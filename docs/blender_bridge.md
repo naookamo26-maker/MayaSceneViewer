@@ -20,6 +20,10 @@ Blender で付けた・直したアニメーションを Maya のリグのコン
   （位置 1e-5〜2e-4）。速さは、コントローラー 91 本のリグで 1 フレーム約 7 ms（約 140 fps 相当）、301 本で約 26 ms（約 39 fps）、
   901 本で約 78 ms（約 13 fps）。下の「ライブのリグ」。
 
+`samples/anim_sample.ma` を Blender で組み立てて描いたもの（フレーム 1・16。スキンで変形した腕と箱）:
+
+![フレーム 1](images/blender_bridge_arm_f1.png) ![フレーム 16](images/blender_bridge_arm_f16.png)
+
 ## 仕組み
 
 ```
