@@ -20,6 +20,15 @@ const AXES = ['x', 'y', 'z'];
 const STATIC_SKIP = new Set(['pa', 'pax', 'pay', 'paz']);
 const CM_PER_UNIT = { mm: 0.1, cm: 1, m: 100, km: 100000, in: 2.54, ft: 30.48, yd: 91.44, mi: 160934.4 };
 
+/**
+ * テイクの一覧（takes）の選んでいる行 active の、書き出したあとの番号（読み込み中・読めなかった行は書き出さないので詰める）。
+ * シーンのアニメーションなら -1、書き出すテイクがなければ null
+ */
+export function exportedTakeIndex(takes, active) {
+  const ready = takes.filter((e) => !e.pending);
+  return ready.length ? ready.indexOf(takes[active]) : null;
+}
+
 /** 名前（DAG のパスなら最後の階層）の名前空間（`armA:prop:crate` → `armA:prop`。なければ ''） */
 export function namespaceOf(name) {
   const leaf = String(name || '').split('|').pop();

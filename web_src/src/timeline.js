@@ -7,6 +7,12 @@ const KEY_TOP = 5;         // キーの印の上端（キャッシュの帯と�
 
 const fmtFrame = (f) => (Number.isInteger(f) ? String(f) : f.toFixed(2));
 
+/** フレームの入力欄の文字列 → 数（空・数でないものは NaN。+'' は 0 になるので、そのまま数にしない） */
+export function frameInput(text) {
+  const s = String(text ?? '').trim();
+  return s === '' ? NaN : +s;
+}
+
 export class Timeline {
   constructor(app) {
     this.app = app;
@@ -28,10 +34,10 @@ export class Timeline {
     on('tl-last', 'click', () => app.goToEdge(1));
     this.slider.addEventListener('input', () => app.scrubTo(+this.slider.value));
     on('tl-frame', 'change', (e) => {
-      const v = +e.target.value;
+      const v = frameInput(e.target.value);
       if (Number.isFinite(v)) app.scrubTo(v); else this.setFrame(app.frame);
     });
-    const range = () => app.setPlaybackRange(+$('tl-start').value, +$('tl-end').value);
+    const range = () => app.setPlaybackRange(frameInput($('tl-start').value), frameInput($('tl-end').value));
     on('tl-start', 'change', range);
     on('tl-end', 'change', range);
     // 入力欄で Enter を押したら確定してフォーカスを外す（以降のキー操作をビューアに戻す）

@@ -180,11 +180,13 @@ export class MeshBatches {
 // M · B⁻¹（X）が同じメッシュどうしなら、頂点に先に B を掛けておけば（法線は B の 3×3）、バインド行列が単位行列の 1 つの
 // メッシュ（ワールド行列 X）で同じ位置になる。法線も同じになるのは B が回転と移動だけのときなので、そういうメッシュだけまとめる。
 // 毎フレーム（sync）、表示・X・材質を確かめ、合わないメッシュは外して元のメッシュで描く（顔ぶれが変わったら三角形の一覧を
-// 作り直す）。何度も出入りするメッシュ（表示が切り替わり続けるものなど）は、まとめないことにする。
+// 作り直す）。短いあいだに何度も出入りするメッシュ（表示が切り替わり続けるものなど）は、しばらくまとめない。
 // 元のメッシュは残し（選択の光線・範囲）、まとめて描くあいだは描画から外す（BATCHED_LAYER）。
 
 const SKIN_ATTRS = ['position', 'normal', 'color', 'uv', 'skinIndex', 'skinWeight', 'skinIndex1', 'skinWeight1'];
-const MAX_TOGGLES = 6;                               // これより多く出入りしたメッシュはまとめない
+const MAX_TOGGLES = 6;                               // TOGGLE_WINDOW のあいだに、これより多く出入りしたメッシュは
+const TOGGLE_WINDOW = 2000;                          // REST のあいだまとめない（ミリ秒）。手で表示を切り替えるくらいでは
+const REST = 5000;                                   // 数え切れず、休んだあとはまたまとめる
 const _x = new Matrix4();
 
 /** B の 3×3 が回転（直交・行列式 1）か */
@@ -209,7 +211,8 @@ export class SkinBatches {
     this.group.name = '__skinBatches';
     this.group.matrixAutoUpdate = false;
     this.batches = [];                               // { mesh, pieces, members: Set(e), index: 全体の三角形, X, dirty }
-    this.state = new Map();                          // e → { active, toggles, never, batches: [...] }
+    this.now = opts.now || (() => performance.now());
+    this.state = new Map();                          // e → { active, toggles, since, restUntil, batches: [...] }
     this.enabled = true;
     const minMembers = opts.minMembers ?? 2;
     const groups = new Map();
@@ -240,7 +243,7 @@ export class SkinBatches {
     for (const b of this.batches) for (const p of b.pieces) count.set(p.e, (count.get(p.e) || 0) + 1);
     for (const [e, n] of count) {
       const slots = e.materials.length > 1 && e.geometry.groups.length ? e.geometry.groups.filter((g) => g.count).length : 1;
-      if (n === slots) this.state.set(e, { active: false, toggles: 0, never: false, batches: [], last: new Float64Array(16).fill(NaN), near: false });
+      if (n === slots) this.state.set(e, { active: false, toggles: 0, since: -Infinity, restUntil: -Infinity, batches: [], last: new Float64Array(16).fill(NaN), near: false });
     }
     for (const b of this.batches) b.pieces = b.pieces.filter((p) => this.state.has(p.e));
     this.batches = this.batches.filter((b) => b.pieces.length);
@@ -334,9 +337,10 @@ export class SkinBatches {
   sync() {
     if (!this.enabled) return;
     visStamp++;
+    const now = this.now();
     for (const [e, st] of this.state) {
       const o = e.skinned;
-      let want = !st.never && shownInTree(o);
+      let want = now >= st.restUntil && shownInTree(o);
       if (want) {
         // メッシュの親を動かした（ポーズ確認など）: まとめたときの X（M · B⁻¹）と違えば、元のメッシュで描く。
         // M が前の sync と同じなら、前の判定のまま（X を計算し直さない）
@@ -352,7 +356,8 @@ export class SkinBatches {
       }
       if (want === st.active) continue;
       st.active = want;
-      if (++st.toggles > MAX_TOGGLES) { st.never = true; st.active = false; want = false; }
+      if (now - st.since > TOGGLE_WINDOW) { st.since = now; st.toggles = 0; }
+      if (++st.toggles > MAX_TOGGLES) { st.restUntil = now + REST; st.active = false; want = false; }
       o.layers.set(want ? BATCHED_LAYER : 0);
       for (const b of st.batches) {
         if (want) b.members.add(e); else b.members.delete(e);
