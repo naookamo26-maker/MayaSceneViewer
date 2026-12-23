@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { openPackage, readZipDirectory } from '../src/package.js';
+import { crc32, openPackage, readZipDirectory } from '../src/package.js';
 import { decodeArray } from '../src/arrays.js';
 import { buildScene } from '../src/sceneBuilder.js';
 import { imageInfo } from '../src/textures.js';
@@ -93,6 +93,26 @@ test('view.json（書き出したときの表示の状態）は scene.savedView 
 
 test('zip でないもの・壊れたものは分かりやすい誤りにする', async () => {
   await assert.rejects(openPackage(new TextEncoder().encode('{"schema":1}').buffer), /zip として読めません/);
+});
+
+test('中身が壊れた .msv は、違う値のまま開かずに誤りにする', async () => {
+  assert.equal(crc32(new TextEncoder().encode('123456789')), 0xCBF43926);
+  const at = (buf, name, frac) => { const e = readZipDirectory(buf).get(name); return e.dataStart + Math.floor(e.compSize * frac); };
+  for (const name of ['scene.json', 'bin/data.bin']) {
+    for (let k = 0; k < 8; k++) {
+      const buf = load('sample_arm.msv');
+      new Uint8Array(buf)[at(buf, name, (k + 0.5) / 9)] ^= 0x10;
+      await assert.rejects(openPackage(buf), /壊れています/, `${name} ${k}`);
+    }
+  }
+  // 圧縮していない項目（画像）は、使うときに誤りになる。表示の状態だけなら、警告を出してシーンは開く
+  const buf = load('textured_sample.msv');
+  new Uint8Array(buf)[at(buf, 'textures/0.webp', 0.5)] ^= 0x10;
+  new Uint8Array(buf)[at(buf, 'view.json', 0.5)] ^= 0x10;
+  const { scene, pkg } = await openPackage(buf);
+  assert.equal(scene.savedView, undefined);
+  assert.ok(scene.warnings.some((w) => w.includes('view.json')));
+  await assert.rejects(pkg.read('textures/0.webp'), /壊れています/);
 });
 
 test('WebP の先頭から大きさとアルファの有無を読む', () => {
