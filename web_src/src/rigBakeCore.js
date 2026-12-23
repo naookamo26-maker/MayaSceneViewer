@@ -20,6 +20,7 @@ export function createBaker(anim, nodes) {
   const t1 = performance.now();
   const rig = new RigEvaluator(clip, nodes, (ni) => statics[ni]);
   const rigMs = performance.now() - t1;
+  rig.diffPlayback = false;                            // 送るのは全部の数（土台との違いは、受け取った側のレイヤーで取る）
   rig.setPlaybackLimit(Number.MAX_SAFE_INTEGER);      // 作ったフレームはすぐ送って捨てるので、上限はなし
   // timing: 評価のプロファイラに出す、ワーカーの中の時間（準備・最初のフレーム）
   return { rig, sentDeps: new Map(), sentReads: new Set(),
