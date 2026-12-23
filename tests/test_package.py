@@ -37,8 +37,10 @@ def make_textured_sample(path: str = os.path.join(ROOT, "samples", "textured_sam
 
 
 def _strip(scene: dict) -> dict:
-    """比べるため: テクスチャ（同梱で書き換わる）と、読み込み時に付く source.packagePath を除く"""
+    """比べるため: テクスチャ（同梱で書き換わる）と、読み込み時に付く source.packagePath を除く。
+    PC のパスは .msv に入らない（test_no_local_paths）ので、どちらもファイル名だけにして比べる"""
     s = json.loads(json.dumps(scene))
+    package._strip_paths(s)
     s.pop("textures", None)
     s.pop("savedView", None)
     (s.get("source") or {}).pop("packagePath", None)
@@ -302,6 +304,63 @@ class PackageTest(unittest.TestCase):
             zf.writestr("scene.json", "{}")
         with self.assertRaises(package.PackageError):
             package.read_package(newer)
+
+    def test_corrupt_entries(self):
+        """中身が壊れた .msv は PackageError。テイクだけが壊れていれば、警告を出してシーンは開く"""
+        def flip(src, name, dst):
+            with zipfile.ZipFile(src) as zf:
+                i = zf.getinfo(name)
+            with open(src, "rb") as f:
+                b = bytearray(f.read())
+            b[i.header_offset + 30 + len(name.encode("utf-8")) + i.compress_size // 2] ^= 0x10
+            with open(dst, "wb") as f:
+                f.write(b)
+        src, dst = self.out("ok.msv"), self.out("corrupt.msv")
+        take = {"name": "a", "times": list(range(50)), "values": list(range(50))}
+        package.write_package(load_ma(ARM, animation=True), src, takes=[take])
+        for name in ("scene.json", "bin/data.bin"):
+            flip(src, name, dst)
+            with self.assertRaisesRegex(package.PackageError, "壊れています"):
+                package.read_package(dst)
+        flip(src, "bin/takes.bin", dst)
+        scene, _ = package.read_package(dst)
+        self.assertNotIn("savedTakes", scene)
+        self.assertTrue(any("takes.json" in w for w in scene["warnings"]))
+
+    def test_no_local_paths(self):
+        """書き出した .msv に、PC のフォルダの場所が残らない（シーン・リファレンス・テクスチャ・警告）。元のシーンは変えない"""
+        root = os.path.join(self.tmp, "SECRET User (x)")
+        shutil.copytree(os.path.join(ROOT, "samples", "reference_project"), os.path.join(root, "ref"))
+        shutil.copytree(os.path.join(ROOT, "samples", "textured_project"), os.path.join(root, "tex"))
+        lost = os.path.join(root, "lost.ma")
+        with open(lost, "w", encoding="utf-8") as f:
+            f.write('//Maya ASCII 2024 scene\nfile -r -ns "q" -rfn "qRN" -typ "mayaAscii" "D:/SECRET a/b/prop x.ma";\n')
+        out = self.out("paths.msv")
+        for path in (os.path.join(root, "ref", "scenes", "shot.ma"),
+                     os.path.join(root, "tex", "scenes", "textured_sample.ma"), lost):
+            scene = load_ma(path, animation=True)
+            before = json.dumps(scene)
+            package.write_package(scene, out, textures="all", takes=[{"name": "t", "warnings": ["%s を読めません" % path]}])
+            self.assertEqual(json.dumps(scene), before)
+            with zipfile.ZipFile(out) as zf:
+                for name in zf.namelist():
+                    self.assertNotIn(b"SECRET", zf.read(name), "%s %s" % (path, name))
+            back, _ = package.read_package(out)
+            self.assertEqual(back["source"]["path"], os.path.basename(path))
+            self.assertEqual(back["savedTakes"][0]["warnings"], ["%s を読めません" % os.path.basename(path)])
+        self.assertEqual(back["source"]["references"][0]["path"], "prop x.ma")
+
+    def test_clean_text(self):
+        clean = package._text_cleaner(["C:/My (old) dir/b c.tga"])
+        for text, want in (
+                ("見つかりません: C:/My (old) dir/b c.tga（試したパス: /home/me/a.tga / D:\\\\x y\\\\c.tga）",
+                 "見つかりません: b c.tga（試したパス: a.tga / c.tga）"),
+                (r"\\\\server\\share\\a.ma", "a.ma"),
+                ("移動/回転/スケール a/b/c https://example.com/x/y sourceimages/a.tga",) * 2):
+            text = text.replace("\\\\", "\\")
+            self.assertEqual(clean(text), want.replace("\\\\", "\\"))
+        self.assertEqual(package._file_name("sourceimages/a.tga"), "sourceimages/a.tga")
+        self.assertEqual(package._file_name(r"C:\\a\\b.ma".replace("\\\\", "\\")), "b.ma")
 
     def test_cli_pack(self):
         out = self.out("cli.msv")

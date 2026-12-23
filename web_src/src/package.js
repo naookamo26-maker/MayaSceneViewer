@@ -16,7 +16,7 @@ export const TAKES_ONLY = 'テイクだけのファイル（.msva）です。シ
 const FORMAT_VERSION = 2;          // 2: 数値の配列を詰め直す（ref.encoding）。1 の .msv も読める
 const TYPES = { float32: Float32Array, int32: Int32Array, uint16: Uint16Array, uint8: Uint8Array };
 
-/** zip の目次: 名前 → { method, compSize, size, dataStart } */
+/** zip の目次: 名前 → { method, crc, compSize, size, dataStart } */
 export function readZipDirectory(buffer) {
   const u8 = new Uint8Array(buffer);
   const dv = new DataView(buffer instanceof ArrayBuffer ? buffer : u8.buffer, u8.byteOffset, u8.byteLength);
@@ -34,6 +34,7 @@ export function readZipDirectory(buffer) {
   for (let k = 0; k < count; k++) {
     if (dv.getUint32(p, true) !== 0x02014b50) throw new Error('zip の目次が壊れています');
     const method = dv.getUint16(p + 10, true);
+    const crc = dv.getUint32(p + 16, true);
     const compSize = dv.getUint32(p + 20, true);
     const size = dv.getUint32(p + 24, true);
     const nameLen = dv.getUint16(p + 28, true), extraLen = dv.getUint16(p + 30, true), commentLen = dv.getUint16(p + 32, true);
@@ -42,14 +43,31 @@ export function readZipDirectory(buffer) {
     // 中身の位置は、各項目の前のローカルヘッダの大きさ（名前・拡張の長さは目次と違うことがある）で決まる
     if (dv.getUint32(local, true) !== 0x04034b50) throw new Error(`zip の項目が壊れています: ${name}`);
     const dataStart = local + 30 + dv.getUint16(local + 26, true) + dv.getUint16(local + 28, true);
-    entries.set(name, { method, compSize, size, dataStart });
+    entries.set(name, { method, crc, compSize, size, dataStart });
     p += 46 + nameLen + extraLen + commentLen;
   }
   return entries;
 }
 
+let crcTable = null;
+
+/** zip の検査値（CRC-32） */
+export function crc32(bytes) {
+  if (!crcTable) {
+    crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+      crcTable[n] = c;
+    }
+  }
+  const T = crcTable;
+  let c = -1;
+  for (let i = 0, n = bytes.length; i < n; i++) c = T[(c ^ bytes[i]) & 255] ^ (c >>> 8);
+  return (c ^ -1) >>> 0;
+}
+
 async function inflateRaw(bytes) {
-  if (typeof DecompressionStream === 'undefined') throw new Error('このブラウザは展開（DecompressionStream）に対応していません');
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
@@ -63,14 +81,21 @@ export class ScenePackage {
 
   has(name) { return this.entries.has(name); }
 
-  /** 項目を展開して Uint8Array で返す */
+  /** 項目を展開して Uint8Array で返す。壊れていれば（展開できない・大きさか検査値が目次と違う）誤りにする */
   async read(name) {
     const e = this.entries.get(name);
     if (!e) throw new Error(`パッケージに ${name} がありません`);
     const raw = this.bytes.subarray(e.dataStart, e.dataStart + e.compSize);
-    if (e.method === 0) return raw.slice();
-    if (e.method === 8) return inflateRaw(raw);
-    throw new Error(`対応していない圧縮方式です（${e.method}）: ${name}`);
+    if (e.method !== 0 && e.method !== 8) throw new Error(`対応していない圧縮方式です（${e.method}）: ${name}`);
+    if (e.method === 8 && typeof DecompressionStream === 'undefined') throw new Error('このブラウザは展開（DecompressionStream）に対応していません');
+    let out = null;
+    try {
+      out = e.method === 0 ? raw.slice() : await inflateRaw(raw);
+    } catch (err) { /* 展開できない: 下で誤りにする */ }
+    if (!out || out.length !== e.size || crc32(out) !== e.crc) {
+      throw new Error(`ファイルが壊れています（${name} を正しく読めません）。もう一度コピーするか、書き出し直してください`);
+    }
+    return out;
   }
 
   async readJson(name) {
