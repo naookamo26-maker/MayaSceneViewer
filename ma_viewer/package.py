@@ -30,6 +30,9 @@ zip の圧縮は、JSON とバイナリは deflate、WebP・PNG・JPEG（もと�
     （UDIM はタイルごとに tiles[k].packed）
   * 同梱しなかったもの: "packed": null、"omitted": "albedo-only"（アルベドだけ入れたとき）・"none"（入れないとき）・
     "missing"（元から見つからない）・"unreadable"（読めない・表示できない形式）
+
+人に渡すファイルなので、書き出した PC のフォルダの場所は残さない（_strip_paths）: 元の .ma・リファレンス・テクスチャの絶対パスは
+ファイル名だけにし、警告・補足の文の中の絶対パスも同じにする。相対パス・環境変数で書かれたパスはそのまま。
 """
 from __future__ import annotations
 
@@ -37,6 +40,7 @@ import base64
 import io
 import json
 import os
+import re
 import time
 import zipfile
 import zlib
@@ -78,6 +82,78 @@ def is_package(path: str) -> bool:
 
 class PackageError(ValueError):
     pass
+
+
+# ---------------------------------------------------------------------------- PC のパスを除く
+_ABS_PATH = re.compile(r"(?:[A-Za-z]:)?[\\/]|file:|~", re.I)
+# 文の中の絶対パスの、フォルダの部分（C:/a/b/・//server/share/・/home/a/）。フォルダ名の途中の空白は含めるが、
+# 「a.tga / b.tga」のような区切りの / を巻き込まないよう、名前の両端の空白は含めない
+_NAME = r"[^\\/:*?\"<>|\n、。「」（）\s](?:[^\\/:*?\"<>|\n、。「」（）]*[^\\/:*?\"<>|\n、。「」（）\s])?"
+_ABS_DIR = re.compile(r"(?:(?<![A-Za-z])[A-Za-z]:|(?<![\w.:\\/|~*$}>-]))[\\/]+(?:%s[\\/]+)+" % _NAME)
+
+
+def _file_name(p):
+    """絶対パスならファイル名だけにする（Windows・Unix のどちらの書き方でも）。相対パス・None はそのまま"""
+    if not isinstance(p, str) or not _ABS_PATH.match(p):
+        return p
+    return re.split(r"[\\/]", p.rstrip("\\/"))[-1]
+
+
+def _text_cleaner(paths) -> Callable[[object], object]:
+    """文の中の絶対パスをファイル名だけにする関数。paths: シーンに出てくるパス（文に出てくれば、括弧などがあっても確実に置き換える）"""
+    known = sorted({p for p in paths if isinstance(p, str) and len(p) > 3 and _ABS_PATH.match(p)}, key=len, reverse=True)
+    rx = re.compile("(?:%s)(?![\\\\/])" % "|".join(map(re.escape, known))) if known else None
+
+    def clean(text):
+        if not isinstance(text, str) or ("/" not in text and "\\" not in text):
+            return text
+        if rx is not None:
+            text = rx.sub(lambda m: _file_name(m.group()), text)
+        return _ABS_DIR.sub("", text)
+    return clean
+
+
+def _clean_list(obj, key: str, clean) -> None:
+    if isinstance(obj, dict) and isinstance(obj.get(key), list):
+        obj[key] = [clean(x) for x in obj[key]]
+
+
+def _strip_paths(scene_out: dict) -> None:
+    """書き出すシーンから、PC のフォルダの場所を除く（scene_out は書き出し用の複製。その場で書き換える。
+    テクスチャは _pack_textures の前に呼ばないこと: resolved を使って読むため）"""
+    source = scene_out.get("source") if isinstance(scene_out.get("source"), dict) else {}
+    refs = [dict(r) for r in source.get("references") or []]
+    textures = [dict(t) for t in scene_out.get("textures") or []]
+    clean = _text_cleaner(_scene_paths(source, refs, textures))
+    if "path" in source:
+        source["path"] = _file_name(source["path"])
+    if source.get("references") is not None:
+        for r in refs:
+            r.update({k: _file_name(r[k]) for k in ("path", "resolved") if k in r})
+            if r.get("reason"):
+                r["reason"] = clean(r["reason"])
+        source["references"] = refs
+    if scene_out.get("textures") is not None:
+        for t in textures:
+            if "path" in t:
+                t["path"] = _file_name(t["path"])
+            if t.get("tried"):
+                t["tried"] = []
+            if t.get("note"):
+                t["note"] = clean(t["note"])
+        scene_out["textures"] = textures
+    for obj in (scene_out, scene_out.get("animation")):
+        for key in ("warnings", "notes"):
+            _clean_list(obj, key, clean)
+
+
+def _scene_paths(source: dict, refs: List[dict], textures: List[dict]) -> List[str]:
+    out = [source.get("path")]
+    for r in refs:
+        out += [r.get("path"), r.get("resolved")]
+    for t in textures:
+        out += [t.get("path"), t.get("resolved")] + list(t.get("tried") or [])
+    return out
 
 
 # ---------------------------------------------------------------------------- 画像の変換
@@ -282,6 +358,14 @@ def _pack_number_lists(obj):
     return out
 
 
+def _read_entry(zf: zipfile.ZipFile, name: str) -> bytes:
+    """zip の項目を読む。壊れていれば（検査値が合わない・展開できない）PackageError"""
+    try:
+        return zf.read(name)
+    except (zipfile.BadZipFile, zlib.error, EOFError) as exc:
+        raise PackageError("ファイルが壊れています（%s を読めません: %s）" % (name, exc)) from exc
+
+
 def _restore_arrays(obj, zf: zipfile.ZipFile, buffers: Dict[str, bytes]):
     """バイナリを指す配列 {"dtype", "count", "buffer", "offset", "encoding"} を、base64 の {"dtype", "count", "data"} に
     戻す（その場で書き換える）"""
@@ -289,7 +373,7 @@ def _restore_arrays(obj, zf: zipfile.ZipFile, buffers: Dict[str, bytes]):
         if "buffer" in obj and "dtype" in obj and "count" in obj and "data" not in obj:
             name = obj["buffer"]
             if name not in buffers:
-                buffers[name] = zf.read(name)
+                buffers[name] = _read_entry(zf, name)
             size = _DTYPE_SIZE.get(obj["dtype"])
             if size is None:
                 raise PackageError("対応していない配列の型です: %s" % obj["dtype"])
@@ -313,6 +397,10 @@ def _restore_arrays(obj, zf: zipfile.ZipFile, buffers: Dict[str, bytes]):
 def _write_takes_entries(zf: zipfile.ZipFile, takes: List[dict]) -> None:
     """takes.json と bin/takes.bin を zip に書く"""
     chunks: List[bytes] = []
+    takes = [dict(t) for t in takes]
+    clean = _text_cleaner(())
+    for t in takes:
+        _clean_list(t, "warnings", clean)
     out = _move_arrays({"takes": [_pack_number_lists(t) for t in takes]}, chunks, [0], TAKES_BIN)
     zf.writestr(zipfile.ZipInfo(TAKES_NAME, _date_time()), json.dumps(out, ensure_ascii=False, separators=(",", ":")),
                 compress_type=zipfile.ZIP_DEFLATED)
@@ -321,7 +409,7 @@ def _write_takes_entries(zf: zipfile.ZipFile, takes: List[dict]) -> None:
 
 
 def _read_takes_entries(zf: zipfile.ZipFile) -> List[dict]:
-    data = json.loads(zf.read(TAKES_NAME).decode("utf-8"))
+    data = json.loads(_read_entry(zf, TAKES_NAME).decode("utf-8"))
     takes = data.get("takes") if isinstance(data, dict) else None
     if not isinstance(takes, list):
         raise PackageError("takes.json の形が正しくありません（takes がありません）")
@@ -419,7 +507,7 @@ class _Packer:
                 return None, "unreadable"
             try:
                 data = self.source.read(packed)
-            except (KeyError, OSError) as exc:
+            except (KeyError, OSError, PackageError) as exc:
                 self.warnings.append("%s: 同梱のテクスチャを読めません（%s）" % (label, exc))
                 return None, "unreadable"
             name = "textures/%s%s" % (stem, os.path.splitext(packed)[1].lower())
@@ -546,6 +634,7 @@ def write_package(scene: dict, path: str, textures: str = DEFAULT_TEXTURES, max_
             if textures != "none" or scene_out.get("textures"):
                 say("テクスチャを入れています")
                 _pack_textures(scene_out, textures, packer)
+            _strip_paths(scene_out)
             manifest = {"format": FORMAT_NAME, "version": FORMAT_VERSION, "textures": textures,
                         "textureFormat": "webp" if convert else "original", "maxSize": max_size if convert else None,
                         "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "generator": "MayaSceneViewer",
@@ -600,7 +689,7 @@ class Package:
 
     def read(self, name: str) -> bytes:
         with zipfile.ZipFile(self.path) as zf:
-            return zf.read(name)
+            return _read_entry(zf, name)
 
     def texture_names(self, scene: dict) -> set:
         """シーンの textures が指す、zip の中の名前（ビューアに渡してよいもの）"""
@@ -616,7 +705,7 @@ class Package:
     def load_scene(self) -> dict:
         """共通 JSON の dict にする（数値の配列は base64 の {"dtype", "count", "data"} に戻す。.json と同じ形）"""
         with zipfile.ZipFile(self.path) as zf:
-            scene = _restore_arrays(json.loads(zf.read("scene.json").decode("utf-8")), zf, {})
+            scene = _restore_arrays(json.loads(_read_entry(zf, "scene.json").decode("utf-8")), zf, {})
             takes = None
             if TAKES_NAME in self.names:
                 try:
