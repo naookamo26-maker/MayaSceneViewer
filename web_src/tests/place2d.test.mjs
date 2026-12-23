@@ -38,7 +38,9 @@ function manager() {
   const m = new MapManager();
   m.reset(data);
   const decoded = { kind: 'data', image: { data: new Uint8Array(4), width: 1, height: 1 }, width: 1, height: 1, hasAlpha: false };
-  data.textures.forEach((info, ti) => m.state.set(String(ti), { status: 'ok', ti, tile: 0, info, decoded, textures: new Map() }));
+  data.textures.forEach((info, ti) => m.state.set(String(ti), {
+    status: 'ok', ti, tile: 0, info, decoded, image: { status: 'ok', decoded, bases: new Map() }, textures: new Map(),
+  }));
   return m;
 }
 
