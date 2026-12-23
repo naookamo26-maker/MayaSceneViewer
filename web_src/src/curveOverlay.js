@@ -3,6 +3,7 @@
 // リグで形が変わるカーブ（skinCluster・制御点の接続）は setShape() で形を差し替える。
 import { BufferGeometry, Color, Float32BufferAttribute, Line, LineBasicMaterial, Vector3 } from 'three';
 import { parseNurbsCurve, pointAt, domain, withCvs } from './curve.js';
+import { CurveBatch } from './curveBatch.js';
 import { TEMPLATE_COLOR, isTemplated } from './displayType.js';
 import { installLeafUpdate, worldMatrixOf } from './sceneBuilder.js';
 
@@ -44,6 +45,7 @@ export class CurveOverlay {
   constructor() {
     this.items = [];          // { entry, line, base（ファイルの形）, color, node }
     this.byNode = new Map();  // transform のノード番号 → items の番号の配列
+    this.batch = null;        // まとめて描く線（curveBatch.js）
     this.visible = true;
     this.hiddenNodes = null;
     this.selected = -1;
@@ -51,6 +53,7 @@ export class CurveOverlay {
   }
 
   clear() {
+    if (this.batch) { this.batch.dispose(); this.batch = null; }
     for (const it of this.items) {
       it.line.removeFromParent();
       it.line.geometry.dispose();
@@ -61,7 +64,8 @@ export class CurveOverlay {
     this.selected = -1;
   }
 
-  build(built, curves) {
+  /** @param scene 指定すると、線をまとめて描く（まとめた線をここに足す。描画の前に sync を呼ぶこと） */
+  build(built, curves, scene = null) {
     this.clear();
     (curves || []).forEach((c, ci) => {
       const curve = curveFromEntry(c);
@@ -84,7 +88,14 @@ export class CurveOverlay {
     });
     built.curveItems = this.items;            // 範囲の計算（computeBounds）に使う
     this.apply();
+    if (scene) {
+      this.batch = new CurveBatch(this.items);
+      if (this.batch.mesh) scene.add(this.batch.mesh);
+    }
   }
+
+  /** 描画の前に（シーンの行列を計算したあと）呼ぶ */
+  sync() { if (this.batch) this.batch.sync(); }
 
   /** ci 番目のカーブの形を差し替える（null ならファイルの形に戻す） */
   setShape(ci, curve) {
@@ -102,6 +113,7 @@ export class CurveOverlay {
       it.line.geometry.setAttribute('position', new Float32BufferAttribute(arr, 3));
     }
     it.line.geometry.boundingSphere = null;
+    if (this.batch) this.batch.updateShape(it);
   }
 
   setVisible(v) { this.visible = v; this.apply(); }

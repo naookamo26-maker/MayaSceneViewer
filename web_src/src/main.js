@@ -404,6 +404,7 @@ class ViewerApp {
       if (this.batches) this.batches.sync();
       const tb = recording ? performance.now() : 0;
       if (this.skinBatches) this.skinBatches.sync();
+      this.curves.sync();
       this.scene.matrixWorldAutoUpdate = false;
       if (recording) {
         const t1 = performance.now();
@@ -947,7 +948,7 @@ class ViewerApp {
       this.skinBatches = new SkinBatches(built);
       this.scene.add(this.skinBatches.group);
       this.updateBatching();
-      this.curves.build(built, data.curves);
+      this.curves.build(built, data.curves, this.scene);
       this.initVisibility();
       mark('姿勢');
       const bounds = computeBounds(built, true);
