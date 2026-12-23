@@ -8,6 +8,8 @@ import path from 'node:path';
 import { Group, Matrix4, Quaternion, Vector3 } from 'three';
 import { AnimationClip } from '../src/animation.js';
 import { RigEvaluator } from '../src/rig.js';
+import { withCvs } from '../src/curve.js';
+import { BATCHED_LAYER } from '../src/meshBatches.js';
 import { CurveOverlay, CURVE_COLOR, curveFromEntry, curvePoints } from '../src/curveOverlay.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -77,6 +79,55 @@ test('CurveOverlay: transform の子に線を置き、表示・選択・形の�
   assert.ok(built.curveItems === ov.items);
   ov.clear();
   assert.equal(it.line.parent, null);
+});
+
+test('CurveOverlay: まとめて描く線に、表示・行列・色・形の差し替えを写す（元の線は選択に使う）', () => {
+  const root = new Group(), scene = new Group();
+  const nodeObjects = data.nodes.map(() => { const g = new Group(); g.matrixAutoUpdate = false; root.add(g); return g; });
+  scene.add(root);
+  const ov = new CurveOverlay();
+  ov.build({ nodeObjects }, data.curves, scene);
+  const { batch } = ov;
+  assert.ok(batch.mesh && batch.mesh.parent === scene);
+  const ci = data.curves.indexOf(curveOf('ctrl_circleShape')), it = ov.items[ci], m = batch.byItem.get(it);
+  const at = m.slot * 20;
+  const sync = () => { scene.updateMatrixWorld(true); ov.sync(); };
+  const color = () => Array.from(batch.data.subarray(at + 16, at + 20));
+  sync();
+  assert.ok(batch.mesh.visible);
+  assert.equal(it.line.layers.mask, 1 << BATCHED_LAYER);
+  assert.deepEqual(color(), [it.color.r, it.color.g, it.color.b].map(Math.fround).concat(1));
+  // 点と線分: 元の線と同じ点を、同じ順につなぐ
+  const src = it.line.geometry.getAttribute('position').array, dst = batch.mesh.geometry.getAttribute('position').array;
+  assert.deepEqual(dst.slice(m.start * 3, (m.start + m.count) * 3), src);
+  const index = Array.from(batch.mesh.geometry.index.array).filter((v) => v >= m.start && v < m.start + m.count);
+  assert.deepEqual(index, Array.from({ length: m.count - 1 }, (_, k) => [m.start + k, m.start + k + 1]).flat());
+  // 動かす・選ぶ・隠す。変わらなければ送り直さない
+  nodeObjects[it.node].matrix.makeTranslation(1, 2, 3);
+  sync();
+  assert.deepEqual(Array.from(batch.data.subarray(at + 12, at + 16)), [1, 2, 3, 1]);
+  const version = batch.texture.version;
+  sync();
+  assert.equal(batch.texture.version, version);
+  ov.setSelected(it.node);
+  sync();
+  assert.deepEqual(color().slice(0, 3), it.line.material.color.toArray().map(Math.fround));
+  nodeObjects[it.node].visible = false;                        // 親だけを隠しても描かない
+  sync();
+  assert.equal(color()[3], 0);
+  nodeObjects[it.node].visible = true;
+  // 形の差し替え: 点の数が同じなら写し、違えば元の線で描く
+  ov.setShape(ci, withCvs(it.base, it.base.cvs.map((p) => p.clone().multiplyScalar(2))));
+  assert.deepEqual(dst.slice(m.start * 3, (m.start + m.count) * 3), it.line.geometry.getAttribute('position').array);
+  ov.setShape(ci, ov.items.find((x) => x && x.line.geometry.getAttribute('position').count !== m.count).base);
+  sync();
+  assert.equal(it.line.layers.mask, 1);
+  assert.equal(color()[3], 0);
+  ov.setVisible(false);
+  sync();
+  assert.equal(batch.mesh.visible, false);
+  ov.clear();
+  assert.equal(scene.children.length, 1);
 });
 
 test('リグで形が変わるカーブ: グラフの shape がカーブの番号を指し、変形した形を返す', () => {

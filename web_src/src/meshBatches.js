@@ -53,7 +53,10 @@ function drawGeometry(geometry) {
 // 祖先まで表示か（sync の中で、同じ祖先を何度もたどらないよう、求めた結果を祖先にも覚える。sync のたびに visStamp を進める）
 let visStamp = 0;
 const _chain = [];
-function shownInTree(o) {
+/** 表示を調べ直す（shownInTree が覚えた結果を捨てる。描画のたびに、調べ始める前に呼ぶ） */
+export function nextVisibility() { visStamp++; }
+
+export function shownInTree(o) {
   let res = true, n = 0;
   for (let p = o; p; p = p.parent) {
     if (p.__visStamp === visStamp) { res = p.__vis; break; }
