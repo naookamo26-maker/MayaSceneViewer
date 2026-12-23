@@ -16,7 +16,7 @@ import {
 import { base64ToArrayBuffer } from './textures.js';
 import { MapManager, usageFor } from './mapManager.js';
 import { PACKAGE_EXT, TAKES_EXT, openPackage, openTakes } from './package.js';
-import { chooseTarget, composeAnimation, countMatches, decodeTake, encodeTake, exportedTakeIndex, extractTakes, namespaceOf, reasonText, splitAnimation, takeTargetLabel } from './takes.js';
+import { chooseTarget, composeAnimation, countMatches, decodeTake, encodeTake, exportedTakeIndex, extractTakes, namespaceOf, reasonText, splitAnimation, takeRange, takeTargetLabel } from './takes.js';
 import { TakePanel } from './takePanel.js';
 import { buildTakesFile } from './takeFile.js';
 import { buildShareQuery, fetchFailureMessage, isZip, parseShareQuery } from './share.js';
@@ -28,7 +28,7 @@ import { UI, referenceOf } from './ui.js';
 import { connectBridge, isQtHost } from './bridge.js';
 import { History, sameChanges } from './history.js';
 import { compareGpuCpuSkinning } from './skinCheck.js';
-import { AnimationClip, worldRotationDegrees } from './animation.js';
+import { AnimationClip, clipRange, worldRotationDegrees } from './animation.js';
 import { RigEvaluator, hiddenByProps, readSnapshotMat, snapshotStride } from './rig.js';
 import { Timeline } from './timeline.js';
 import { CurveOverlay } from './curveOverlay.js';
@@ -49,6 +49,8 @@ import { TransferBuffer } from './transfer.js';
 // eslint-disable-next-line no-undef
 const VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.0-dev';
 const D2R = Math.PI / 180;
+// 切り替えたテイク（とシーンのアニメーション）の評価器を、いまのものを含めていくつまで取っておくか（戻したときに作り直さない）
+const PREPARED_MAX = 3;
 const DEFAULTS = {
   shading: 'smooth', wire: false, skin: true, joints: false, xray: true, grid: true,   // 骨は初期状態で非表示（J で切り替え）
   curves: false,                 // NURBS カーブ（コントローラーの形など。初期状態は表示しない）
@@ -115,7 +117,10 @@ class ViewerApp {
     // 再生キャッシュを Web Worker で作る（使えなければ、画面のスレッドの空き時間に作る）
     this.bakers = new BakeWorkers({
       onImported: () => this.updateCacheView(),
-      onDone: () => this.updateCacheView(),
+      onDone: () => {
+        if (this.freePlaybackRoom()) this.scheduleBake();       // 上限に達していたら、ほかのテイクの分を空けて続きを作る
+        this.updateCacheView();
+      },
       onError: (message) => {
         this.log('warn', `再生キャッシュのワーカーを使えないため、画面のスレッドで作ります: ${message}`);
         setTimeout(() => this.scheduleBake(), 0);         // フレームを変えるのを待たずに、画面のスレッドで作り始める
@@ -144,6 +149,7 @@ class ViewerApp {
     this.sceneAnim = null;
     this.sceneRange = null;         // シーンのアニメーションの、自分で変えた再生範囲 [開始, 終了]（null は元のまま）
     this.takeBases = new Map();
+    this.prepared = new Map();      // 評価の準備を終えたアニメーション（テイクの項目か 'scene' → preparedOf の中身。古い順）
     this.poseSourceChosen = false;  // 読み込んでから、姿勢の基準を自分で切り替えたか（アニメーションの読み込みで自動で切り替えない）
     this.cameras = [];              // シーンのカメラ（共通 JSON の cameras）
     this.viewCamera = -1;           // いま見ているカメラ（-1 は自由視点）
@@ -1068,6 +1074,7 @@ class ViewerApp {
     this.sceneAnim = null;
     this.sceneRange = null;
     this.takeBases.clear();
+    this.prepared.clear();
     if (this.takePanel) this.takePanel.render();
     this.pauseSequence();
     this.sequence = null;
@@ -1153,12 +1160,11 @@ class ViewerApp {
     if (key === 'tool' && !TOOLS.includes(value)) return;
     if (key === 'playbackCacheMB') {
       value = Math.max(0, Number(value) || 0);
-      if (this.rig) this.rig.setPlaybackLimit(value * MB);
       // 次回の起動でも使う（Python の QSettings に保存する。読み戻したときは保存し直さない）
       if (!opts.restoring && this.bridge && this.bridge.saveSetting) this.bridge.saveSetting(key, String(value));
     }
     this.settings[key] = value;
-    if (key === 'playbackCacheMB') { this.updateCacheView(); this.scheduleBake(); }
+    if (key === 'playbackCacheMB') { this.sharePlayback(); this.updateCacheView(); this.scheduleBake(); }
     if (key === 'gizmoSize' && this.gizmo) this.gizmo.setSize(value);
     if (key === 'space' && this.gizmo) this.gizmo.setSpace(value);
     if (key === 'grid' && this.grid) this.grid.visible = !!value;      // シーンがなくても切り替えられる
@@ -1626,10 +1632,11 @@ class ViewerApp {
     this.sceneAnim = anim;
     this.sceneRange = null;
     this.takeBases.clear();
+    this.prepared.clear();
     for (const e of this.takes) e.report = null;          // 土台が変わったので、当たり方を調べ直す
     if (this.activeTake >= 0 && this.takes[this.activeTake]) return this.setTake(this.activeTake);
     this.activeTake = -1;
-    const ok = this.applyAnimation(anim);
+    const ok = this.applyAnimation(anim, { key: 'scene' });
     this.takePanel.render();
     return ok;
   }
@@ -1644,9 +1651,10 @@ class ViewerApp {
     let tp = performance.now();
     const part = (label) => { const t = performance.now(); parts.push([label, t - tp]); tp = t; };
     this.animParts = parts;
+    const ready = this.preparedOf(opts.key, anim);  // 前に切り替えたときの評価器（なければ作る）
     let clip;
     try {
-      clip = new AnimationClip(anim, { keepKeyArrays: true });   // キーのデータは型付き配列にしてワーカーに送る
+      clip = ready ? ready.clip : new AnimationClip(anim, { keepKeyArrays: true });   // キーのデータは型付き配列にしてワーカーに送る
       const bad = clip.nodes.find((ni) => !(ni >= 0 && ni < this.data.nodes.length));
       if (bad !== undefined) throw new Error(`ノード番号 ${bad} がシーンにありません`);
     } catch (err) {
@@ -1654,6 +1662,10 @@ class ViewerApp {
       this.log('error', err && err.stack || err);
       this.loadEvent('animation', 'failed');
       return false;
+    }
+    if (ready) {
+      Object.assign(clip, clipRange(anim));        // 前に使っていたあいだに変えた範囲を、いまの anim の範囲に戻す
+      ready.rig.play = null;
     }
     if (opts.range) [clip.start, clip.end] = opts.range;
     part('カーブ');
@@ -1670,15 +1682,20 @@ class ViewerApp {
     this.updateVisibility();
     // リグ（コンストレイント・IK・計算ノード）を含めて評価する（上で作成）。動かないノードはファイルの値
     // 姿勢の基準が変わったときに子のスケール補正も掛け直すよう、動くノードとその子を覚えておく
-    this.rig = new RigEvaluator(clip, this.data.nodes, (ni) => this.built.nodeObjects[ni].userData.fileMatrix);
-    this.rig.setPlaybackLimit(this.settings.playbackCacheMB * MB);
+    this.rig = ready ? ready.rig
+      : new RigEvaluator(clip, this.data.nodes, (ni) => this.built.nodeObjects[ni].userData.fileMatrix);
+    this.sharePlayback();
     part('評価器');
     // ワーカーにも同じアニメーションを渡す（受け取った JSON の文字列があれば、それを渡す。複製より速い）
     // 文字列がなければ、キーのデータを型付き配列にしたもの（数のリストのままより、送る・受け取るときの複製がずっと速い）
-    const compact = clip.takeKeyArrays(anim);
+    const compact = ready ? ready.compact : clip.takeKeyArrays(anim);
     const sent = this.animationText && this.animationText.anim === anim ? this.animationText.text : compact;
-    this.bakers.reset(this.rig, sent, this.data.nodes);
+    // テイクの切り替えでは、先に画面に出し、ワーカーの用意はフレームを頼むとき（少しあと）にする。続けて切り替えたとき・
+    // 再生キャッシュが残っているときは、用意しないで済む
+    this.bakers.reset(this.rig, sent, this.data.nodes, !opts.take);
     part('ワーカー');
+    const kept = ready || { anim, clip, rig: this.rig, compact, report: opts.report || null, saved: null, controls: null };
+    this.keepPrepared(opts.key, kept);
     this.profiler.clear();
     this.animationText = null;
     const touched = new Set();
@@ -1698,7 +1715,10 @@ class ViewerApp {
     this.worldNeedsFull = true;
     // 保存時の値は、保存したときのフレーム（time1）の値（カーブで決まる値は .ma に残っていないため）。
     // バインドポーズの表示で、バインドポーズの情報がないノードに使う
-    for (const [ni, m] of this.rig.evaluate(clip.current, undefined, new Map())) {
+    if (!kept.saved || kept.saved.f !== clip.current) {
+      kept.saved = { f: clip.current, mats: this.rig.evaluate(clip.current, undefined, new Map()) };
+    }
+    for (const [ni, m] of kept.saved.mats) {
       this.built.nodeObjects[ni].userData.savedMatrix.copy(m);
     }
     part('最初の評価');
@@ -1707,11 +1727,8 @@ class ViewerApp {
     // 推定・不明のノードをジョイントの表示で色分けする
     this.overlay.setStatus(this.rig.fallback.size || this.rig.tainted.size ? (ni) => this.rig.statusOf(ni) : null);
     // コントローラー（ジョイント・メッシュ以外でリグを動かすノード）の目印。役割（IK・ポールベクターなど）で形を変える
-    const meshNodes = new Set(this.built.meshes.map((e) => e.transform));
-    // （カーブの形を持つコントローラーは、カーブそのものが見えるので目印を出さない）
-    const controls = [...this.rig.directDrivers].filter((ni) => this.data.nodes[ni].type !== 'joint'
-      && !meshNodes.has(ni) && !this.curves.hasCurve(ni)).sort((a, b) => a - b);
-    const roles = classifyControls(anim.graph || [], this.data.nodes, controls, anim.props || []);
+    if (!kept.controls) kept.controls = this.findControls(anim);
+    const { controls, roles } = kept.controls;
     // 骨のない部分の大きさの基準: スキンのあるメッシュ（なければメッシュ全体）の大きさ
     this.overlay.setControllers(controls, roles, characterRadius(this.built) || this.sceneRadius);
     this.applyControlOptions();
@@ -1744,6 +1761,16 @@ class ViewerApp {
       + `動くノード ${num(this.rig.moving.size)} 個・${clip.start}〜${clip.end} フレーム）`
       + (switched ? '。姿勢の基準を「ファイルの値」に切り替えました（B でバインドポーズ）' : ''), 6000);
     return true;
+  }
+
+  /** コントローラーの一覧と役割（グラフから決まり、フレームによらない） */
+  findControls(anim) {
+    const meshNodes = new Set(this.built.meshes.map((e) => e.transform));
+    // （カーブの形を持つコントローラーは、カーブそのものが見えるので目印を出さない）
+    const controls = [...this.rig.directDrivers].filter((ni) => this.data.nodes[ni].type !== 'joint'
+      && !meshNodes.has(ni) && !this.curves.hasCurve(ni)).sort((a, b) => a - b);
+    const roles = classifyControls(anim.graph || [], this.data.nodes, controls, anim.props || []);
+    return { controls, roles };
   }
 
   /** いまのアニメーションで動いていたノード（と子）を、ファイルの値に戻す（アニメーションを入れ替える前） */
@@ -1806,6 +1833,61 @@ class ViewerApp {
       this.takeBases.set(key, base);
     }
     return composeAnimation(scene, base, [{ take: e.take, namespace: e.namespace, root: e.root || null }]);
+  }
+
+  /** 準備を終えたアニメーション（key: テイクの項目か 'scene'）。anim が違えば（作り直したもの）使わない */
+  preparedOf(key, anim) {
+    const p = key ? this.prepared.get(key) : null;
+    return p && p.anim === anim ? p : null;
+  }
+
+  /** ほかのテイクのために取っておく評価器のうち、再生キャッシュのあるもの（古い順） */
+  otherPlayback() { return [...this.prepared.values()].map((p) => p.rig).filter((r) => r !== this.rig && r.snapshotBytes > 0); }
+
+  /**
+   * 再生キャッシュの上限（設定）を、いまのアニメーションと、取っておく評価器で分け合う。取っておく分は上限の半分までにし、
+   * 残りをいまのアニメーションの上限にする（足りなくなったら freePlaybackRoom で空ける）
+   */
+  sharePlayback() {
+    const limit = this.settings.playbackCacheMB * MB;
+    const others = this.otherPlayback();
+    let kept = others.reduce((n, r) => n + r.snapshotBytes, 0);
+    const mine = this.rig ? this.rig.snapshotBytes : 0;
+    while (others.length && (kept > limit / 2 || kept + mine > limit)) {
+      const r = others.shift();
+      kept -= r.snapshotBytes;
+      r.clearPlayback();
+    }
+    if (this.rig) this.rig.setPlaybackLimit(limit - kept);
+  }
+
+  /** いまのアニメーションの再生キャッシュが上限に達していたら、取っておく評価器の分を古いものから捨てて空ける。空けたら true */
+  freePlaybackRoom() {
+    let freed = false;
+    while (this.rig && this.rig.playbackFull) {
+      const [r] = this.otherPlayback();
+      if (!r) break;
+      r.clearPlayback();
+      this.sharePlayback();
+      freed = true;
+    }
+    return freed;
+  }
+
+  /** 準備を終えたアニメーションを覚える（古いものから捨てる） */
+  keepPrepared(key, p) {
+    if (!key) return;
+    this.prepared.delete(key);
+    this.prepared.set(key, p);
+    while (this.prepared.size > PREPARED_MAX) this.prepared.delete(this.prepared.keys().next().value);
+  }
+
+  /** 前に切り替えたテイクなら、当てた animation と report（composeTake と同じ形。範囲はいまのテイクのもの）。なければ null */
+  preparedTake(e) {
+    const p = this.prepared.get(e);
+    if (!p) return null;
+    Object.assign(p.anim, takeRange(e.take));
+    return { animation: p.anim, report: p.report };
   }
 
   /** テイクの当たり方（行の警告の印。まだ調べていなければ調べる） */
@@ -1973,14 +2055,14 @@ class ViewerApp {
     let ok = true;
     if (!(i >= 0 && this.takes[i])) {
       this.activeTake = -1;
-      if (this.sceneAnim) ok = this.applyAnimation(this.sceneAnim, { take: true, range: this.sceneRange });
+      if (this.sceneAnim) ok = this.applyAnimation(this.sceneAnim, { take: true, key: 'scene', range: this.sceneRange });
       else if (this.clip) this.clearAnimation();
       if (!opts.quiet) this.ui.setMessage(this.sceneAnim ? 'シーンのアニメーションに戻しました' : 'アニメーションを外しました', 4000);
     } else {
       const e = this.takes[i];
       let r;
       try {
-        r = this.composeTake(e);
+        r = this.preparedTake(e) || this.composeTake(e);
       } catch (err) {
         this.log('error', err && err.stack || err);
         this.ui.showError(`テイク ${e.take.name} を当てられませんでした。\n${err && err.message || err}`);
@@ -1989,7 +2071,7 @@ class ViewerApp {
       e.report = r.report;
       this.activeTake = i;
       if (this.seqFollow) this.setSequenceFollow(false);    // テイクのあいだは、シーケンスで見る表示を外す
-      ok = this.applyAnimation(r.animation, { take: true });
+      ok = this.applyAnimation(r.animation, { take: true, key: e, report: r.report });
       const sceneFps = this.sceneAnim ? +this.sceneAnim.fps : null;
       if (sceneFps && +e.take.fps && Math.abs(sceneFps - e.take.fps) > 1e-6) {
         this.log('info', `テイク ${e.take.name}: フレームレート ${e.take.fps} fps で再生します（シーンは ${sceneFps} fps）`);
@@ -2013,6 +2095,7 @@ class ViewerApp {
     e.namespace = c.namespace;
     e.root = c.root || null;
     e.report = null;
+    this.prepared.delete(e);
     if (i === this.activeTake) this.setTake(i, { quiet: true });
     this.takeReport(i);
     this.takePanel.render();
@@ -2083,6 +2166,7 @@ class ViewerApp {
     if (!this.takes[i]) return;
     const name = this.takes[i].pending ? this.takes[i].name : this.takes[i].take.name;
     if (i === this.activeTake) this.setTake(-1, { quiet: true });
+    this.prepared.delete(this.takes[i]);
     this.takes.splice(i, 1);
     if (this.activeTake > i) this.activeTake--;
     this.takePanel.render();
@@ -2512,6 +2596,7 @@ class ViewerApp {
    */
   scheduleBake() {
     if (this.loadBusy) { this.stopBake(); return; }       // 読み込み中は作らない（終わってから作る）
+    this.freePlaybackRoom();
     clearTimeout(this.bakeTimer);
     if (this.bakeHandle) { (window.cancelIdleCallback || clearTimeout)(this.bakeHandle); this.bakeHandle = null; }
     if (!this.rig || !this.hasTimeline || this.rig.playbackFull) { this.bakers.cancel(); return; }
@@ -2543,6 +2628,7 @@ class ViewerApp {
       // 空き時間が残っているあいだ続ける（作り終えたら、いまのフレームの状態に戻す）
       const made = rig.bake(todo, () => deadline.timeRemaining() > 4);
       this.updateCacheView();
+      if (this.freePlaybackRoom()) { this.scheduleBake(); return; }
       if (made && made < todo.length) this.bakeHandle = idle(step, { timeout: 2000 });
     };
     // 再生中・ポーズ確認の操作中は作らない（フレームごとに待ち直す。止まってから作り始める）

@@ -493,16 +493,20 @@ export function poseChannels(x, isScale, D) {
 
 const AXIS = { x: 0, y: 1, z: 2 };
 
+/** 共通 JSON の animation の再生範囲と、保存したときのフレーム */
+export function clipRange(anim) {
+  let start = +anim.start, end = +anim.end;
+  if (!(end >= start)) { start = 0; end = 0; }
+  return { start, end, current: Number.isFinite(+anim.current) ? +anim.current : start };
+}
+
 /** 読み込んだアニメーション。evaluate(フレーム) でノードごとのローカル行列を計算する */
 export class AnimationClip {
   /** @param opts { keepKeyArrays: 型付き配列にしたキーのデータを持っておく（takeKeyArrays で渡す） } */
   constructor(anim, opts = {}) {
     this.raw = anim;
     this.fps = +anim.fps || 24;
-    this.start = +anim.start;
-    this.end = +anim.end;
-    if (!(this.end >= this.start)) { this.start = 0; this.end = 0; }
-    this.current = Number.isFinite(+anim.current) ? +anim.current : this.start;
+    Object.assign(this, clipRange(anim));
     const times = decodeArray(anim.times);
     const values = decodeArray(anim.values);
     const types = decodeArray(anim.tangentTypes, Uint8Array);

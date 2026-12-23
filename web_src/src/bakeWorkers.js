@@ -2,6 +2,7 @@
 // ワーカーのコードは build.mjs が別にまとめて __RIG_WORKER_SOURCE__ に埋め込む（file:// のページからも起動できるよう Blob にする）。
 // ワーカーが使えないとき（Node.js のテスト・起動に失敗したとき）は available が false になり、ビューアは従来どおり
 // 画面のスレッドの空き時間に作る（main.js の scheduleBake）。
+import { packJson } from './packJson.js';
 import { decodeBaked } from './rigBakeCore.js';
 
 /* global __RIG_WORKER_SOURCE__ */
@@ -23,7 +24,9 @@ export class BakeWorkers {
     this.broken = !SOURCE || typeof Worker === 'undefined';
     this.token = 0;              // 評価器（アニメーション）ごとの番号。古い評価器の結果は捨てる
     this.rig = null;
-    this.init = null;
+    this.init = null;            // { anim, nodes }（ワーカーに渡す元）
+    this.packs = new WeakMap();  // anim → 詰めたもの（すべてのワーカーと、同じアニメーションに戻したときに使い回す）
+    this.nodesPack = null;       // { src, data } nodes を詰めたもの（シーンが同じなら使い回す）
     this.job = null;             // { id, sig, keys, poses, queue: フレーム, busy: 処理中のワーカーの数 }
     this.jobId = 0;
     this.timer = null;
@@ -63,15 +66,31 @@ export class BakeWorkers {
 
   get available() { return !this.broken; }
 
-  /** 新しい評価器（アニメーション）にする。ワーカーは最初に頼むときに起動して、アニメーションを渡す */
-  reset(rig, anim, nodes) {
+  /** 新しい評価器（アニメーション）にする。warm: ワーカーを先に用意する（false なら、最初にフレームを頼むとき） */
+  reset(rig, anim, nodes, warm = true) {
     this.cancel();
     this.token++;
     this.resetStats();
     this.rig = rig;
     this.init = rig ? { anim, nodes } : null;
-    for (const w of this.workers) w.ready = false;
-    this.warm();
+    if (!rig || (this.nodesPack && this.nodesPack.src !== nodes)) this.nodesPack = null;
+    this.retire();
+    if (warm) this.warm();
+  }
+
+  /**
+   * 前のアニメーションを渡したワーカーを終わらせる（新しいものを起動して渡し直す）。使い回すと、前の評価器の片付けが済む前に
+   * 次の評価器を作ってメモリが重なり、テイクを続けて切り替えると、大きなリグではブラウザの上限（ページ全体で約 4 GB）に
+   * 達して落ちることがある。前のアニメーションの準備・作りかけのフレームも、ここで止まる
+   */
+  retire() {
+    if (this.probes) { for (const cb of this.probes.values()) cb(null); this.probes = null; }
+    this.workers = this.workers.filter((w) => {
+      if (w.token < 0) return true;
+      w.worker.onmessage = w.worker.onerror = null;
+      w.worker.terminate();
+      return false;
+    });
   }
 
   /**
@@ -90,11 +109,20 @@ export class BakeWorkers {
   sendInit(w) {
     if (w.token === this.token) return;
     const t = performance.now();
-    w.worker.postMessage({ type: 'init', token: this.token, anim: this.init.anim, nodes: this.init.nodes,
-      sentAt: performance.timeOrigin + t });
+    const { anim, nodes } = this.packed();
+    w.worker.postMessage({ type: 'init', token: this.token, anim, nodes, sentAt: performance.timeOrigin + performance.now() });
     this.stat.sendMs += performance.now() - t;
     w.token = this.token;
     w.sent = 0;
+  }
+
+  /** ワーカーに渡す形（1 回だけ詰めて、すべてのワーカーで使い回す。packJson.js）。JSON の文字列で受け取ったものはそのまま */
+  packed() {
+    const { anim } = this.init;
+    let pack = typeof anim === 'string' ? anim : this.packs.get(anim);
+    if (!pack) this.packs.set(anim, pack = packJson(anim));
+    if (!this.nodesPack) this.nodesPack = { src: this.init.nodes, data: packJson(this.init.nodes) };
+    return { anim: pack, nodes: this.nodesPack.data };
   }
 
   /** いま作っているものを止める（ワーカーは止めない。処理中のフレームの結果は届けば取り込む） */
@@ -111,6 +139,7 @@ export class BakeWorkers {
     this.workers = [];
     this.rig = null;
     this.init = null;
+    this.nodesPack = null;
   }
 
   /**
@@ -196,11 +225,14 @@ export class BakeWorkers {
           done(e.data.frames ? e.data : null);
         };
         worker.onerror = () => { worker.terminate(); done(null); };
-        worker.postMessage({ type: 'probe', id, fresh: true, frames, anim: this.init.anim, nodes: this.init.nodes });
+        const { anim, nodes } = this.packed();
+        worker.postMessage({ type: 'probe', id, fresh: true, frames, anim, nodes });
         return;
       }
-      const w = this.workers.find((x) => x.token === this.token);
+      this.ensureWorkers();                         // まだ渡していなければ（warm していないとき）、ここで渡す
+      const w = this.workers.find((x) => x.token === this.token) || this.workers[0];
       if (!w) { done(null); return; }
+      this.sendInit(w);
       (this.probes || (this.probes = new Map())).set(id, (r) => done(r && r.frames ? r : null));
       w.worker.postMessage({ type: 'probe', id, token: this.token, frames });
     });

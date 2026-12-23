@@ -601,8 +601,8 @@ export function chooseTarget(scene, take) {
 }
 
 /** ノードのローカル行列の材料（restNodes か、なければ nodes[].attrs から作る）。warn は形がずれうるとき true */
-function restEntryOf(scene, ni) {
-  const r = (scene.restNodes || []).find((e) => e.node === ni);
+function restEntryOf(scene, ni, index = null) {
+  const r = index ? index.get(ni) : (scene.restNodes || []).find((e) => e.node === ni);
   if (r) return { entry: cloneEntry(r), warn: false };
   const n = scene.nodes[ni];
   const a = n.attrs || {};
@@ -634,6 +634,11 @@ const REASONS = { missing: '相手がない', ambiguous: 'あいまい', attr: '
 /** report の理由の文言 */
 export function reasonText(reason) { return REASONS[reason] || reason; }
 
+/** テイクの範囲（start・end）から決まる、当てた animation の項目 */
+export function takeRange(take) {
+  return { start: take.start, end: take.end, animStart: take.animStart ?? take.start, animEnd: take.animEnd ?? take.end, current: take.start };
+}
+
 /**
  * 土台にテイクを当てた animation を作る（元の base・テイクは書き換えない）。
  * @param scene 当てる先のシーン（nodes・meshes・curves・restNodes・source）
@@ -659,6 +664,17 @@ export function composeAnimation(scene, base, entries) {
   times.set(ka.times); values.set(ka.values); types.set(ka.types.subarray(0, Math.min(ka.types.length, ka.times.length * 2)));
   const fixed = Array.from(ka.fixed);
   let keyOff = ka.times.length;
+  // 結び付けごとに一覧を探さないための索引（ノード・属性 → channels の項目、種類・番号 → props の項目、ノード → restNodes の項目）
+  const channelsOf = new Map();
+  for (const c of channels) {
+    const k = `${c.node}.${c.attr}`;
+    const list = channelsOf.get(k);
+    if (list) list.push(c); else channelsOf.set(k, [c]);
+  }
+  const replaced = new Set();                    // テイクのカーブに置き換えた channels の項目
+  const propOf = new Map();
+  for (const p of props) { const k = `${p.kind}.${p.index}`; if (!propOf.has(k)) propOf.set(k, p); }
+  let restIndex = null;
   const dagGraph = new Map(graph.filter((g) => g.dag >= 0).map((g) => [g.dag, g]));
   const sceneUnit = CM_PER_UNIT[(scene.source && scene.source.linearUnit) || 'cm'] || 1;
   const warnedRest = [];
@@ -666,7 +682,11 @@ export function composeAnimation(scene, base, entries) {
 
   const ensureRest = (ni) => {
     if (restOf.has(ni)) return restOf.get(ni);
-    const { entry, warn } = restEntryOf(scene, ni);
+    if (!restIndex) {
+      restIndex = new Map();
+      for (const e of scene.restNodes || []) if (!restIndex.has(e.node)) restIndex.set(e.node, e);
+    }
+    const { entry, warn } = restEntryOf(scene, ni, restIndex);
     if (warn) warnedRest.push(scene.nodes[ni].name);
     restNodes.push(entry);
     restOf.set(ni, entry);
@@ -763,10 +783,11 @@ export function composeAnimation(scene, base, entries) {
         const kind = b.prop;
         const r = resolveTarget(index, b.target, takeNs, kind);
         if (!r.kind || (kind === 'node' && r.kind !== 'node')) { miss(r.reason || 'missing'); continue; }
-        let p = props.find((x) => x.kind === kind && x.index === r.index);
+        let p = propOf.get(`${kind}.${r.index}`);
         if (!p) {
           p = { kind, index: r.index, inputs: {}, static: visStatic(scene, kind, r.index) };
           props.push(p);
+          propOf.set(`${kind}.${r.index}`, p);
         }
         p.inputs[b.attr] = src;
         report.applied++;
@@ -780,9 +801,10 @@ export function composeAnimation(scene, base, entries) {
         if (g && g.inputs && g.inputs[b.attr] && g.inputs[b.attr].curve === undefined) { miss('connected'); continue; }
         if (b.curve !== undefined) {
           ensureRest(ni);
-          const old = channels.findIndex((c) => c.node === ni && c.attr === b.attr);
-          if (old >= 0) channels.splice(old, 1);
-          channels.push({ node: ni, attr: b.attr, curve: src.curve });
+          const ch = { node: ni, attr: b.attr, curve: src.curve };
+          const list = channelsOf.get(`${ni}.${b.attr}`);
+          if (list) { replaced.add(list.shift()); list.push(ch); } else channelsOf.set(`${ni}.${b.attr}`, [ch]);
+          channels.push(ch);
           if (g) setInput(g, b.attr, src);
         } else {
           setInput(ensureGraphNode(ni), b.attr, src);
@@ -821,7 +843,8 @@ export function composeAnimation(scene, base, entries) {
   }
   // スケールが動くノードの子で、親のスケールを打ち消すもの（joint の segmentScaleCompensate など）も動くノードにする
   // （土台にアニメーションがないとき、材料がないと子の行列が親のスケールに追従しない）
-  const scaled = new Set(channels.filter((c) => c.attr[0] === 's').map((c) => c.node));
+  const liveChannels = replaced.size ? channels.filter((c) => !replaced.has(c)) : channels;
+  const scaled = new Set(liveChannels.filter((c) => c.attr[0] === 's').map((c) => c.node));
   for (const g of graph) {
     if (g.dag >= 0 && g.inputs && Object.keys(g.inputs).some((k) => /^s[xyz]?$/.test(k))) scaled.add(g.dag);
   }
@@ -834,22 +857,18 @@ export function composeAnimation(scene, base, entries) {
     report.warnings.push(`ローカル行列の材料がないノード（${warnedRest.slice(0, 5).join('・')}${warnedRest.length > 5 ? ' など' : ''}）は、`
       + 'ピボット・rotateAxis が合わず形がずれることがあります。');
   }
-  channels.sort((a, b) => a.node - b.node || (a.attr < b.attr ? -1 : a.attr > b.attr ? 1 : 0));
+  liveChannels.sort((a, b) => a.node - b.node || (a.attr < b.attr ? -1 : a.attr > b.attr ? 1 : 0));
   restNodes.sort((a, b) => a.node - b.node);
   const animation = {
     ...base,
-    curves, channels, graph, props, nodes: restNodes,
+    curves, channels: liveChannels, graph, props, nodes: restNodes,
     times, values, tangentTypes: types, fixedTangents: Float32Array.from(fixed),
   };
   delete animation.stats;
   if (last) {
     animation.fps = last.fps ?? animation.fps;
     animation.timeUnit = last.timeUnit ?? animation.timeUnit;
-    animation.start = last.start;
-    animation.end = last.end;
-    animation.animStart = last.animStart ?? last.start;
-    animation.animEnd = last.animEnd ?? last.end;
-    animation.current = last.start;
+    Object.assign(animation, takeRange(last));
   }
   return { animation, report };
 }
