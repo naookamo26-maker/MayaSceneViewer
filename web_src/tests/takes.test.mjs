@@ -11,10 +11,11 @@ import { Matrix4 } from 'three';
 import { AnimationClip } from '../src/animation.js';
 import { RigEvaluator } from '../src/rig.js';
 import {
-  chooseNamespace, chooseTarget, composeAnimation, decodeTake, encodeTake, namespaceOf, splitAnimation, stripNamespace,
+  chooseNamespace, chooseTarget, composeAnimation, decodeTake, encodeTake, exportedTakeIndex, namespaceOf, splitAnimation, stripNamespace,
   takeNamespaces, targetRoots,
 } from '../src/takes.js';
 import { openPackage, openTakes } from '../src/package.js';
+import { frameInput } from '../src/timeline.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const samples = path.resolve(here, '../../samples');
@@ -462,4 +463,19 @@ test('同じリグが 1 体なら、当てる先のノードは決めない', ()
   const pick = chooseTarget(src, take);
   assert.equal(pick.root, null);
   assert.equal(pick.candidates.length, 1);
+});
+
+test('保存するテイクの番号は、書き出さない行（読み込み中・読めなかった行）を除いて数える', () => {
+  const a = { take: { name: 'A' } }, b = { take: { name: 'B' } }, bad = { pending: true, error: '読めない' };
+  assert.equal(exportedTakeIndex([bad, a, bad, b], 1), 0);
+  assert.equal(exportedTakeIndex([bad, a, bad, b], 3), 1);
+  assert.equal(exportedTakeIndex([a, b], -1), -1, 'シーンのアニメーション');
+  assert.equal(exportedTakeIndex([bad], -1), null, '書き出すテイクがない');
+});
+
+test('フレームの入力欄: 空は 0 にしない', () => {
+  assert.ok(Number.isNaN(frameInput('')));
+  assert.ok(Number.isNaN(frameInput('  ')));
+  assert.equal(frameInput('0'), 0);
+  assert.equal(frameInput('-12.5'), -12.5);
 });

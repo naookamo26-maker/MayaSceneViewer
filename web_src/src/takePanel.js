@@ -283,7 +283,8 @@ export class TakePanel {
     const html = [];
     const sceneLabel = app.sceneAnim ? 'シーンのアニメーション' : 'アニメーションなし';
     const sa = app.sceneAnim;
-    const sceneMeta = sa && Number.isFinite(+sa.start) ? `${fmtFrame(sa.start)}〜${fmtFrame(sa.end)}` : '';
+    const [sceneStart, sceneEnd] = app.sceneRange || (sa ? [sa.start, sa.end] : []);
+    const sceneMeta = sa && Number.isFinite(+sceneStart) ? `${fmtFrame(sceneStart)}〜${fmtFrame(sceneEnd)}` : '';
     if (app.built) {
       html.push(this.rowHtml(-1, sceneLabel, sceneMeta, '', 0));
       takes.forEach((e, i) => {

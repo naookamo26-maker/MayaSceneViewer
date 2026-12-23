@@ -526,13 +526,12 @@ def write_package(scene: dict, path: str, textures: str = DEFAULT_TEXTURES, max_
 
     say("数値の配列をまとめています")
     chunks: List[bytes] = []
-    scene_out = _move_arrays(scene, chunks, [0])
+    # テイクの配列は takes.bin に入れるので、ここ（data.bin）には移さない
+    scene_out = _move_arrays({k: v for k, v in scene.items() if k not in ("savedView", "savedTakes")}, chunks, [0])
     if view == "keep":
         view = scene.get("savedView")
     if isinstance(takes, str) and takes == "keep":
         takes = scene.get("savedTakes")
-    scene_out.pop("savedView", None)
-    scene_out.pop("savedTakes", None)
     if isinstance(scene_out.get("source"), dict):
         scene_out["source"] = dict(scene_out["source"])
         for k in _RUNTIME_KEYS:

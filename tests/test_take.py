@@ -146,6 +146,12 @@ class TestTakeFiles(unittest.TestCase):
         self.assertEqual(len(package.read_takes(self.path("s2.msv"))), 1)
         package.write_package(scene2, self.path("s3.msv"), textures="none", takes=None)
         self.assertEqual(package.read_takes(self.path("s3.msv")), [])
+        # テイクの配列は takes.bin だけに入れる（シーンの data.bin には残さない）
+        def bin_size(name):
+            with zipfile.ZipFile(self.path(name)) as zf:
+                return zf.getinfo("bin/data.bin").file_size
+        self.assertEqual(bin_size("s2.msv"), bin_size("s.msv"))
+        self.assertEqual(bin_size("s3.msv"), bin_size("s.msv"))
 
     def test_overwrite_same_files(self):
         """開いている .msv（同梱のテクスチャあり）・.msva に、同じ名前で上書きできる"""

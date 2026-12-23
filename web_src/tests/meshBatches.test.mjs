@@ -134,7 +134,8 @@ test('スキン付きメッシュ: 同じ骨・材質のものをまとめ、骨
   const data = JSON.parse(readFileSync(path.resolve(here, '../../samples/shared_skin_sample.json'), 'utf8'));
   const built = buildScene(data);
   built.root.updateMatrixWorld(true);
-  const sb = new SkinBatches(built);
+  let now = 0;
+  const sb = new SkinBatches(built, { now: () => now });
   const byName = (n) => built.meshes.find((e) => e.name === `${n}Shape`);
   assert.equal(sb.batches.length, 1, 'm0〜m2（骨を共有）が 1 つにまとまる');
   assert.deepEqual([...sb.state.keys()].map((e) => e.name).sort(), ['m0Shape', 'm1Shape', 'm2Shape']);
@@ -174,13 +175,20 @@ test('スキン付きメッシュ: 同じ骨・材質のものをまとめ、骨
   sb.sync();
   assert.ok(!b.members.has(m2));
   assert.equal(m2.skinned.layers.mask, 1);
-  // 何度も出入りするメッシュは、まとめなくなる
+  // 手で表示を切り替えるくらいの間隔なら、何度繰り返しても、まとめたまま
   const m0 = byName('m0');
+  for (let k = 0; k < 40; k++) { now += 500; m0.skinned.visible = k % 2 === 1; sb.sync(); }
+  assert.ok(b.members.has(m0), '0.5 秒おきの切り替えでは外さない');
+  // 短いあいだに何度も出入りするメッシュは、しばらくまとめない
+  now += 10000;
   for (let k = 0; k < 10; k++) { m0.skinned.visible = k % 2 === 1; sb.sync(); }
-  assert.ok(sb.state.get(m0).never);
   m0.skinned.visible = true;
   sb.sync();
   assert.ok(!b.members.has(m0));
+  assert.equal(m0.skinned.layers.mask, 1, '休んでいるあいだは元のまま描く');
+  now += 5000;
+  sb.sync();
+  assert.ok(b.members.has(m0), '落ち着いたら、またまとめる');
   sb.dispose();
   for (const e of built.meshes) if (e.skinned) assert.equal(e.skinned.layers.mask, 1);
 });

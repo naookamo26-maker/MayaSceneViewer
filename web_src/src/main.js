@@ -16,7 +16,7 @@ import {
 import { base64ToArrayBuffer } from './textures.js';
 import { MapManager, usageFor } from './mapManager.js';
 import { PACKAGE_EXT, TAKES_EXT, openPackage, openTakes } from './package.js';
-import { chooseTarget, composeAnimation, countMatches, decodeTake, encodeTake, extractTakes, namespaceOf, reasonText, splitAnimation, takeTargetLabel } from './takes.js';
+import { chooseTarget, composeAnimation, countMatches, decodeTake, encodeTake, exportedTakeIndex, extractTakes, namespaceOf, reasonText, splitAnimation, takeTargetLabel } from './takes.js';
 import { TakePanel } from './takePanel.js';
 import { buildTakesFile } from './takeFile.js';
 import { buildShareQuery, fetchFailureMessage, isZip, parseShareQuery } from './share.js';
@@ -142,6 +142,7 @@ class ViewerApp {
     this.takes = [];
     this.activeTake = -1;
     this.sceneAnim = null;
+    this.sceneRange = null;         // シーンのアニメーションの、自分で変えた再生範囲 [開始, 終了]（null は元のまま）
     this.takeBases = new Map();
     this.poseSourceChosen = false;  // 読み込んでから、姿勢の基準を自分で切り替えたか（アニメーションの読み込みで自動で切り替えない）
     this.cameras = [];              // シーンのカメラ（共通 JSON の cameras）
@@ -1065,6 +1066,7 @@ class ViewerApp {
     this.takes = [];
     this.activeTake = -1;
     this.sceneAnim = null;
+    this.sceneRange = null;
     this.takeBases.clear();
     if (this.takePanel) this.takePanel.render();
     this.pauseSequence();
@@ -1622,6 +1624,7 @@ class ViewerApp {
       return true;
     }
     this.sceneAnim = anim;
+    this.sceneRange = null;
     this.takeBases.clear();
     for (const e of this.takes) e.report = null;          // 土台が変わったので、当たり方を調べ直す
     if (this.activeTake >= 0 && this.takes[this.activeTake]) return this.setTake(this.activeTake);
@@ -1652,6 +1655,7 @@ class ViewerApp {
       this.loadEvent('animation', 'failed');
       return false;
     }
+    if (opts.range) [clip.start, clip.end] = opts.range;
     part('カーブ');
     this.pause();
     if (this.rig) this.resetMovedNodes();          // 前のアニメーションだけが動かしていたノードは、ファイルの値に戻す
@@ -1725,7 +1729,8 @@ class ViewerApp {
     // 読み込みのあとで自分でバインドポーズを選んでいたら、そのままにする
     const switched = this.hasTimeline && !this.poseSourceChosen && this.settings.poseSource === 'bind' && hasBindPose(this.built);
     if (switched) this.setSetting('poseSource', 'file');
-    this.applyFrame(clip.current);
+    // 自分で変えた範囲の外になるなら、範囲の端のフレームにする
+    this.applyFrame(opts.range ? Math.min(Math.max(clip.current, clip.start), clip.end) : clip.current);
     if (this.seqFollow) this.applySequence();
     part('フレームの反映');
     this.fpsMeter = null;
@@ -1968,7 +1973,7 @@ class ViewerApp {
     let ok = true;
     if (!(i >= 0 && this.takes[i])) {
       this.activeTake = -1;
-      if (this.sceneAnim) ok = this.applyAnimation(this.sceneAnim, { take: true });
+      if (this.sceneAnim) ok = this.applyAnimation(this.sceneAnim, { take: true, range: this.sceneRange });
       else if (this.clip) this.clearAnimation();
       if (!opts.quiet) this.ui.setMessage(this.sceneAnim ? 'シーンのアニメーションに戻しました' : 'アニメーションを外しました', 4000);
     } else {
@@ -2602,8 +2607,10 @@ class ViewerApp {
       const t = this.takes[this.activeTake].take;
       t.start = start;
       t.end = end;
-      this.takePanel.render();
+    } else {
+      this.sceneRange = [start, end];                               // テイクから戻したときに使う（アニメーションの元の値は変えない）
     }
+    this.takePanel.render();
     this.timeline.setRange(start, end);
     this.curveEditor.render();
     if (this.frame < start || this.frame > end) this.scrubTo(Math.min(Math.max(this.frame, start), end));
@@ -3873,7 +3880,8 @@ class ViewerApp {
       v.range = [this.clip.start, this.clip.end];
     }
     if (this.sequence) v.sequence = { follow: !!this.seqFollow, frame: this.seqFrame };
-    if (this.takes.length) v.takes = { active: this.activeTake };
+    const active = exportedTakeIndex(this.takes, this.activeTake);
+    if (active !== null) v.takes = { active };
     // 自分で変えた表示だけ（ファイルのままのものは入れない）
     const hidden = [], shown = [];
     nodes.forEach((n, i) => {
