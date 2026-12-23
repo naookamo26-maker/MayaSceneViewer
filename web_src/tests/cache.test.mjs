@@ -398,11 +398,65 @@ test('変化のないフレームは、隣のフレームと行列のデータ�
   for (const f of hold) rig.evaluate(f);
   const snaps = hold.map((f) => rig.snapshots.get(f));
   assert.ok(snaps.slice(1).every((s) => s.owner === snaps[0] && s.mats === snaps[0].mats), '共有する');
-  assert.ok(snaps.slice(1).every((s) => s.bytes < snaps[0].mats.byteLength), '共有したフレームは行列の分を数えない');
-  const sum = () => [...rig.snapshots.values()].reduce((n, s) => n + s.bytes, 0);
+  assert.ok(snaps.slice(1).every((s) => s.bytes < rig.playbackLayer().base.byteLength / 2), '共有したフレームは行列の分を数えない');
+  // 土台のフレームの大きさは、レイヤーに 1 回だけ数える
+  const sum = () => [...rig.snapshots.values()].reduce((n, s) => n + s.bytes, 0) + (rig.playbackLayer().base ? rig.playbackLayer().base.byteLength : 0);
   assert.equal(rig.playbackStats().bytes, sum());
   // 上限を下げて、共有元を捨てる（共有しているフレームも一緒に捨てる。二重に引かない）
   rig.setPlaybackLimit(1);
   assert.equal(rig.playbackStats().bytes, sum());
   for (const s of rig.snapshots.values()) if (s.owner) assert.ok([...rig.snapshots.values()].includes(s.owner), '共有元のないフレームが残っていない');
+});
+
+test('土台のフレームと違う数だけを持ち、戻すとビット単位で同じ（0 と -0・NaN も）', async () => {
+  const { diffSnapshot, snapshotMats } = await import('../src/rig.js');
+  const base = Float32Array.from({ length: 96 }, (_, i) => i * 0.1);
+  const mats = base.slice();
+  base[0] = 0; mats[0] = -0; mats[31] = NaN; mats[32] = 7; mats[63] = -1; mats[95] = 1e-30;
+  const d = diffSnapshot(mats, base);
+  assert.equal(d.vals.length, 5);
+  const bits = (a) => [...new Uint32Array(a.buffer, a.byteOffset, a.length)];
+  const scratch = new Float32Array(96).fill(9);
+  assert.equal(snapshotMats({ mats: d.vals, mask: d.mask, base }, scratch), scratch);
+  assert.deepEqual(bits(scratch), bits(mats));
+  assert.equal(diffSnapshot(base, base).vals.length, 0);
+  assert.equal(diffSnapshot(base.map((v) => v + 1), base), null, 'ほとんど違えば、全部の数のまま');
+  assert.equal(diffSnapshot(new Float32Array(128), base), null, '長さが違う（12 個ずつと 16 個ずつ）');
+});
+
+test('違う数だけを持つキャッシュの値は、全部の数を持つキャッシュとビット単位で同じで、小さい', () => {
+  for (const name of ['ctrl_sample', 'ik_sample', 'rig6_mapped', 'hik_sample', 'vis_camera_sample', 'stretch_spline_mapped', 'fourbyfour_sample']) {
+    const data = load(name);
+    const a = makeRig(data), b = makeRig(data);
+    b.diffPlayback = false;
+    const frames = framesOf(a);
+    // 作る順番（どのフレームが土台になるか）によらない
+    a.bake([...frames].reverse());
+    b.bake(frames);
+    assert.ok(frames.every((f) => a.hasSnapshot(f)), name);
+    for (const f of frames) {
+      const x = a.evaluate(f, undefined, new Map()), y = b.evaluate(f, undefined, new Map());
+      assert.equal(a.lastPath, 'cache');
+      for (const [ni, m] of y) m.elements.forEach((v, k) => assert.ok(Object.is(x.get(ni).elements[k], v), `${name} フレーム ${f}・${ni}・${k}`));
+    }
+    // 動くノードが数個だけだと、印の分で差がない
+    assert.ok(a.snapshotBytes < b.snapshotBytes + (a.moving.size < 5 ? 64 : 0), `${name}: ${a.snapshotBytes} < ${b.snapshotBytes}`);
+    // 数えた大きさは、フレームと土台の合計
+    const L = a.playbackLayer();
+    assert.equal(a.snapshotBytes, [...L.frames.values()].reduce((n, s) => n + s.bytes, 0) + L.base.byteLength, name);
+  }
+});
+
+test('全フレームに要る大きさの見込みを上限にすると、全フレームが入る', () => {
+  for (const name of ['ik_sample', 'rig6_mapped', 'hik_sample']) {
+    const rig = makeRig(load(name));
+    const frames = framesOf(rig);
+    assert.equal(rig.playbackNeed(frames.length), null);
+    rig.setPlaybackLimit(rig.moving.size * 48 * 8);
+    rig.bake(frames);
+    assert.ok(rig.playbackFull && !frames.every((f) => rig.hasSnapshot(f)), name);
+    rig.setPlaybackLimit(rig.playbackNeed(frames.length) * 1.1);
+    rig.bake(frames);
+    assert.ok(frames.every((f) => rig.hasSnapshot(f)), name);
+  }
 });

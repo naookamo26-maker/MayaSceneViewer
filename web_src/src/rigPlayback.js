@@ -4,9 +4,18 @@ import { Matrix4 } from 'three';
 import { enterDeep, isStackOverflow, leaveDeep, mayOverflow, runDeep, useOrder } from './deepEval.js';
 import { buildPlan, runPlan } from './rigCompiled.js';
 import {
-  BUSY, copyKeys, deepHooks, diffKeys, MAX_LAYERS, NO_FRAMES, NO_KEYS, NO_POSE, OPAQUE,
-  overflowReason, packSnapshotMats, poseKeysOf, readSnapshotMat, sameMats, SNAPSHOT_BASE, snapshotStride,
+  BUSY, copyKeys, deepHooks, diffKeys, diffSnapshot, MAX_LAYERS, NO_FRAMES, NO_KEYS, NO_POSE, OPAQUE,
+  overflowReason, packSnapshotMats, poseKeysOf, readSnapshotMat, sameMats, SNAPSHOT_BASE, snapshotMats, snapshotStride,
 } from './rig.js';
+
+/** 1 フレームの行列の大きさ（バイト。土台は含まない） */
+const matBytes = (snap) => snap.mats.byteLength + (snap.mask ? snap.mask.byteLength : 0);
+
+/** 2 つのフレームの行列が同じか（同じレイヤーのもの: 土台が同じなので、違う数の印と値を比べる） */
+function sameSnapshot(a, b) {
+  if (!a.mask !== !b.mask || !sameMats(a.mats, b.mats)) return false;
+  return !a.mask || (a.base === b.base && sameMats(a.mask, b.mask));
+}
 
 export class PlaybackMethods {
   /**
@@ -30,7 +39,7 @@ export class PlaybackMethods {
       return L;
     }
     if (!create) return null;
-    const L = { keys: copyKeys(keys), frames: new Map(), bytes: 0 };
+    const L = { keys: copyKeys(keys), frames: new Map(), bytes: 0, base: null };   // base: 土台のフレームの行列（putMats）
     this.layers.push(L);
     this.trimLayers(L);
     return L;
@@ -95,6 +104,31 @@ export class PlaybackMethods {
   }
 
   /**
+   * フレーム f の行列（mats。全部の数）を snap に入れる: レイヤーの土台と違う数だけにし（diffSnapshot）、隣のフレームと同じなら
+   * 共有する。最初に入れるフレームを土台にする（土台の大きさはレイヤーに数える）。このフレームの分として数える大きさを返す
+   */
+  putMats(layer, f, snap, mats) {
+    snap.mats = mats;
+    if (this.diffPlayback) {
+      if (!layer.base) {
+        layer.base = mats;
+        layer.bytes += mats.byteLength;
+        this.snapshotBytes += mats.byteLength;
+      }
+      const d = diffSnapshot(mats, layer.base);
+      if (d) { snap.mats = d.vals; snap.mask = d.mask; snap.base = layer.base; }
+    }
+    return SNAPSHOT_BASE + (this.shareMats(layer, f, snap) ? 0 : matBytes(snap));
+  }
+
+  /** 再生キャッシュの 1 フレームの、全部の数の並び（次に呼ぶまで使える） */
+  fullMats(snap) {
+    const m = snapshotMats(snap, this.unpacked);
+    if (snap.mask) this.unpacked = m;
+    return m;
+  }
+
+  /**
    * 変化のないフレーム: 隣のフレーム（f−1・f+1）と行列がすべて同じなら、そのデータを共有する（snap.mats を置き換え、
    * 共有元に sharers として覚える。共有したフレームは行列の分を数えない）。共有したら true
    */
@@ -103,8 +137,9 @@ export class PlaybackMethods {
       const other = layer.frames.get(g);
       if (!other) continue;
       const owner = other.owner || other;
-      if (owner === snap || !sameMats(owner.mats, snap.mats)) continue;
+      if (owner === snap || !sameSnapshot(owner, snap)) continue;
       snap.mats = owner.mats;
+      snap.mask = owner.mask;
       snap.owner = owner;
       (owner.sharers || (owner.sharers = [])).push(snap);
       return true;
@@ -128,9 +163,10 @@ export class PlaybackMethods {
             // いま使っているフレームは捨てない。共有元を捨てるなら、これを新しい共有元にして行列の分を数える
             if (x !== snap && x.owner === snap) {
               x.owner = null;
-              x.bytes += snap.mats.byteLength;
-              L.bytes += snap.mats.byteLength;
-              this.snapshotBytes += snap.mats.byteLength;
+              const size = matBytes(snap);
+              x.bytes += size;
+              L.bytes += size;
+              this.snapshotBytes += size;
             }
             continue;
           }
@@ -141,8 +177,25 @@ export class PlaybackMethods {
           this.snapshotBytes -= x.bytes;
         }
       }
-      if (!L.frames.size && L !== this.layer) this.dropLayer(L);
+      if (L.frames.size) continue;
+      if (L !== this.layer) this.dropLayer(L);
+      else if (L.base) {                                 // 使っているレイヤーは残し、土台だけ捨てる
+        L.bytes -= L.base.byteLength;
+        this.snapshotBytes -= L.base.byteLength;
+        L.base = null;
+      }
     }
+  }
+
+  /**
+   * 再生で使うレイヤーで total フレームを覚えるのに要る大きさの見込み（バイト）。覚えたフレームの平均から求める
+   * （まだなければ null）
+   */
+  playbackNeed(total) {
+    const L = this.playbackLayer();
+    if (!L || !L.frames.size) return null;
+    const base = L.base ? L.base.byteLength : 0;
+    return base + ((L.bytes - base) / L.frames.size) * total + this.frameBytes;      // 最後の 1 フレームは見込みの大きさで空きを確かめる
   }
 
   /** 再生キャッシュの状態 { frames（再生で使うレイヤーのフレーム数）, bytes（全レイヤー）, limit, full, layers } */
@@ -184,10 +237,11 @@ export class PlaybackMethods {
     const local = this.cache.local;
     const deps = local.deps || (local.deps = new Map());
     let n = 0, i = 0;
-    const stride = snapshotStride(best.mats, this.moving.size);
+    const mats = this.fullMats(best);
+    const stride = snapshotStride(mats, this.moving.size);
     for (const ni of this.moving) {
       if (!bestAffected.has(ni)) {
-        local.set(ni, readSnapshotMat(best.mats, stride, i, new Matrix4()));
+        local.set(ni, readSnapshotMat(mats, stride, i, new Matrix4()));
         const d = this.nodeDeps.get(ni);
         if (d && d.size) deps.set(ni, new Set(d));          // nodeDeps はあとで足すので、変えない複製にする
         n++;
@@ -233,11 +287,12 @@ export class PlaybackMethods {
     const hit = layer ? layer.frames.get(f) : null;
     if (hit) {
       this.lastPath = 'cache';
-      const stride = snapshotStride(hit.mats, this.moving.size);
+      const mats = this.fullMats(hit);
+      const stride = snapshotStride(mats, this.moving.size);
       let i = 0;
       for (const ni of this.moving) {
         const m = target.get(ni) || new Matrix4();
-        readSnapshotMat(hit.mats, stride, i++, m);
+        readSnapshotMat(mats, stride, i++, m);
         target.set(ni, m);
       }
       this.current = hit;
@@ -315,9 +370,9 @@ export class PlaybackMethods {
   /** フレーム f の動くノードのローカル行列を、再生キャッシュのレイヤー layer に入れる */
   storeSnapshot(f, layer, target) {
     const mats = packSnapshotMats(target, this.moving);
-    this.current = { mats, props: null, curves: new Map(), bytes: 0, layer };
+    this.current = { mats: null, mask: null, base: null, props: null, curves: new Map(), bytes: 0, layer };
     layer.frames.set(f, this.current);
-    this.addSnapshotBytes(this.current, this.shareMats(layer, f, this.current) ? SNAPSHOT_BASE : mats.byteLength + SNAPSHOT_BASE);
+    this.addSnapshotBytes(this.current, this.putMats(layer, f, this.current, mats));
   }
 
   /** フレーム f が（再生で使うレイヤーの）再生キャッシュにあるか */
@@ -391,9 +446,9 @@ export class PlaybackMethods {
       if (!Number.isInteger(fr.f) || L.frames.has(fr.f)) continue;
       if (!snapshotStride(fr.mats, this.moving.size)) continue;       // 動くノードの数が違う（別のリグの結果）
       if (!this.roomFor(L)) break;
-      const snap = { mats: fr.mats, props: fr.props || null, curves: fr.curves || new Map(), bytes: 0, layer: L };
+      const snap = { mats: null, mask: null, base: null, props: fr.props || null, curves: fr.curves || new Map(), bytes: 0, layer: L };
       L.frames.set(fr.f, snap);
-      let bytes = this.shareMats(L, fr.f, snap) ? SNAPSHOT_BASE : fr.mats.byteLength + SNAPSHOT_BASE;
+      let bytes = this.putMats(L, fr.f, snap, fr.mats);
       if (snap.props) bytes += snap.props.reduce((k, p) => k + 64 + Object.keys(p.values).length * 48, 64);
       for (const v of snap.curves.values()) {
         if (v && v.isCurve && !this.countedCurves.has(v)) { this.countedCurves.add(v); bytes += 160 + v.cvs.length * 64; }

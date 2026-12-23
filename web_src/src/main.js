@@ -2321,7 +2321,8 @@ class ViewerApp {
     const snap = this.rig.snapshots.get(f);
     if (snap) {
       const order = new Map([...this.rig.moving].map((ni, i) => [ni, i]));
-      rig.push(compareWith('再生キャッシュ（覚えた値）', (ni) => (order.has(ni) ? snapMat(snap.mats, order.get(ni)) : null)));
+      const snapMats = this.rig.fullMats(snap);
+      rig.push(compareWith('再生キャッシュ（覚えた値）', (ni) => (order.has(ni) ? snapMat(snapMats, order.get(ni)) : null)));
     }
     const posed = !!(this.pose && this.pose.size);
     if (!posed) rig.push(compareWith('いま表示している値', (ni) => this.built.nodeObjects[ni].userData.fileMatrix.elements));
@@ -2553,6 +2554,7 @@ class ViewerApp {
     this.cacheViewKey = key;
     this.cacheViewRig = rig;
     this.cacheViewFrames = frames;
+    this.ui.setCacheNeed(0);
     this.timeline.setCached(st && st.frames ? (f) => frames.has(f) : null);
     if (this.seqPanel) this.seqPanel.setCached(st && st.frames ? (f) => frames.has(f) : null);   // シーケンサの帯も
     // 再生キャッシュを作り終えた（読み込みの経過として Qt のログに出す。アニメーションごとに 1 回）
@@ -2571,7 +2573,9 @@ class ViewerApp {
     for (let f = Math.ceil(this.clip.start); f <= this.clip.end; f++) { total++; if (frames.has(f)) have++; }
     const size = (b) => (b < MB ? `${Math.max(1, Math.ceil(b / 1024))} KB` : `${(b / MB).toFixed(b >= 100 * MB ? 0 : 1)} MB`);
     const full = st.full && have < total;
-    this.ui.setCacheHud(`キャッシュ ${num(have)} / ${num(total)} フレーム・${size(st.bytes)}${full ? `（上限 ${size(st.limit)}）` : ''}`,
+    const need = full ? rig.playbackNeed(total) || 0 : 0;
+    this.ui.setCacheNeed(need, size(need));
+    this.ui.setCacheHud(`キャッシュ ${num(have)} / ${num(total)} フレーム・${size(st.bytes)}${full ? `（上限 ${size(st.limit)}・全フレームには約 ${size(need)}）` : ''}`,
       full ? 'full' : '');
   }
 

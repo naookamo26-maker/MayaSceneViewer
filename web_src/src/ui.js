@@ -1459,6 +1459,20 @@ export class UI {
     el.textContent = text;
     el.className = cls || '';
   }
+  /**
+   * ［表示］メニューの再生キャッシュの上限の下に、全フレームを覚えるのに要る大きさを出す（bytes が 0 なら隠す。
+   * text: 大きさの文字）
+   */
+  setCacheNeed(bytes, text = '') {
+    const el = $('playback-cache-note');
+    el.hidden = !bytes;
+    if (!bytes) return;
+    const values = [...document.querySelectorAll('#opt-playback-cache [data-value]')].map((b) => +b.dataset.value);
+    const i = values.findIndex((mb) => mb * 1048576 >= bytes);
+    const name = i >= 0 ? document.querySelectorAll('#opt-playback-cache [data-value]')[i].textContent : '';
+    el.textContent = `いまの上限では一部のフレームが入りません（毎回計算します）。全フレームには約 ${text} 必要です。`
+      + (name ? `${name} を選ぶと入る見込みです。` : '再生範囲を狭めると、入る割合が増えます。');
+  }
   setFile(text) { $('status-file').textContent = text; }
   setStats(text) { $('status-stats').textContent = text; }
   setMessage(text, ms = 4000) {
