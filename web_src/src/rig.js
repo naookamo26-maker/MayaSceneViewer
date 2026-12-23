@@ -128,6 +128,41 @@ export function snapshotStride(mats, count) {
   return 0;
 }
 
+/**
+ * 1 フレーム分の並び（mats）を、土台（base。レイヤーに最初に入れたフレーム）と違う数だけにする:
+ * { mask（違う数の印。1 ビットずつ）, vals（違う数だけを前から並べたもの） }。違いはビット単位で見る（0 と -0・NaN も
+ * そのまま戻る）。小さくならない・長さが違うときは null。動くノードでも、変わる数は一部だけ（回転だけのジョイントの移動など）
+ */
+export function diffSnapshot(mats, base) {
+  const n = mats.length;
+  if (base.length !== n) return null;
+  const a = new Uint32Array(mats.buffer, mats.byteOffset, n), b = new Uint32Array(base.buffer, base.byteOffset, n);
+  const mask = new Uint32Array((n + 31) >>> 5);
+  let count = 0;
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) { mask[i >>> 5] |= 1 << (i & 31); count++; }
+  if (count + mask.length >= n) return null;
+  const vals = new Float32Array(count), v = new Uint32Array(vals.buffer);
+  let o = 0;
+  for (let w = 0; w < mask.length; w++) {
+    for (let bits = mask[w]; bits; bits &= bits - 1) v[o++] = a[(w << 5) + 31 - Math.clz32(bits & -bits)];
+  }
+  return { mask, vals };
+}
+
+/** 再生キャッシュの 1 フレーム（snap）を、全部の数の並びに戻す。土台との違いで持っていれば out に入れて返す（省けば新しく作る） */
+export function snapshotMats(snap, out = null) {
+  const { mask, base, mats } = snap;
+  if (!mask) return mats;
+  const full = out && out.length === base.length ? out : new Float32Array(base.length);
+  full.set(base);
+  const d = new Uint32Array(full.buffer, full.byteOffset, full.length), v = new Uint32Array(mats.buffer, mats.byteOffset, mats.length);
+  let o = 0;
+  for (let w = 0; w < mask.length; w++) {
+    for (let bits = mask[w]; bits; bits &= bits - 1) d[(w << 5) + 31 - Math.clz32(bits & -bits)] = v[o++];
+  }
+  return full;
+}
+
 /** 再生キャッシュの並びの i 番目の行列を m に入れる */
 export function readSnapshotMat(mats, stride, i, m) {
   const o = i * stride;
@@ -560,6 +595,8 @@ export class RigEvaluator {
     this.frameBytes = this.moving.size * 48 + SNAPSHOT_BASE;    // 1 フレームの大きさの見込み（32 ビットの数を 12 個ずつ。覚えたフレームの最大）
     this.countedCurves = new WeakSet();      // 大きさを数えたカーブの値（時間で変わらない形は全フレームで同じものを使う）
     this.playbackLimit = 512 * 1024 * 1024;
+    this.diffPlayback = true;                // 土台のフレームと違う数だけを持つ（ワーカーは、すぐ送って捨てるので使わない）
+    this.unpacked = null;                    // 全部の数の並びに戻すときの作業用の配列
     this.current = null;                     // いまのフレームの再生キャッシュ（覚えないフレームは null）
     this.seeded = 0;                         // いまのフレームの評価で、ほかのレイヤーから写した動くノードの数（確認用）
     this.reset();

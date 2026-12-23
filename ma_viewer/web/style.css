@@ -425,6 +425,7 @@ table.kv td.l { text-align: left; }
 /* メニューの選択肢（押すとすぐ切り替わる。row: 横並び・grid: 2 列・list: 縦の一覧） */
 .menu-label { margin: 8px 0 4px; color: var(--text-dim); }
 .menu-panel > .menu-label:first-child { margin-top: 0; }
+.menu-note { margin: 6px 0 0; max-width: 260px; color: var(--text-dim); line-height: 1.5; }
 .choices { display: flex; gap: 0; }
 .choices button {
   min-height: 26px; padding: 3px 8px;
