@@ -8,6 +8,8 @@ import { Matrix4, Quaternion, Vector3 } from 'three';
 import { AnimationClip } from '../src/animation.js';
 import { RigEvaluator } from '../src/rig.js';
 import { bakeFrames, createBaker, decodeBaked } from '../src/rigBakeCore.js';
+import { packJson, unpackJson } from '../src/packJson.js';
+import { composeAnimation, splitAnimation, takeRange } from '../src/takes.js';
 import { near } from './near.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -140,4 +142,42 @@ test('ワーカーと同じ作り方: 行列は Float32Array で送り、取り�
   const got = rig.evaluate(2, undefined, new Map());
   assert.equal(rig.lastPath, 'cache');
   for (const [ni, m] of want) m.elements.forEach((v, k) => assert.ok(Math.abs(got.get(ni).elements[k] - v) <= 1e-6 * (1 + Math.abs(v)), `${ni}・${k}`));
+});
+
+test('packJson: JSON で表せない値も、キーの順も、元と同じに戻る', () => {
+  const src = { a: -0, b: [1, NaN, -Infinity, 0, null, 'x'], c: undefined, d: { e: [undefined, -0], f: undefined, g: true },
+    times: Float32Array.from([1, -0, 2.5]), z: 0.1 };
+  const before = structuredClone(src);
+  const p = packJson(src);
+  assert.equal(p.packed, true);
+  assert.deepStrictEqual(src, before, '元は書き換えない');
+  const back = unpackJson(structuredClone(p));
+  assert.deepStrictEqual(back, src);
+  assert.deepEqual(Object.keys(back), Object.keys(src));
+  assert.deepEqual(Object.keys(back.d), Object.keys(src.d));
+});
+
+test('packJson: 扱えないものは、そのまま渡す', () => {
+  for (const x of ['文字列', null, { m: new Map([[1, 2]]) }, { deep: { t: new Uint8Array(2) } }]) {
+    assert.equal(packJson(x), x);
+    assert.equal(unpackJson(x), x);
+  }
+});
+
+test('packJson: 当てたテイクのアニメーション・ノードの一覧が元と同じに戻る', () => {
+  for (const f of files) {
+    const data = JSON.parse(readFileSync(path.join(dir, f), 'utf8'));
+    const { base, take } = splitAnimation(data, '');
+    const { animation } = composeAnimation(data, base, [{ take, namespace: '' }]);
+    for (const x of [animation, data.nodes]) {
+      const p = packJson(x);
+      assert.equal(p.packed, true, f);
+      assert.deepStrictEqual(unpackJson(structuredClone(p)), x, f);
+    }
+  }
+});
+
+test('takeRange: テイクの範囲から、当てた animation の範囲を決める', () => {
+  assert.deepEqual(takeRange({ start: 3, end: 9 }), { start: 3, end: 9, animStart: 3, animEnd: 9, current: 3 });
+  assert.deepEqual(takeRange({ start: 3, end: 9, animStart: 1, animEnd: 20 }), { start: 3, end: 9, animStart: 1, animEnd: 20, current: 3 });
 });
