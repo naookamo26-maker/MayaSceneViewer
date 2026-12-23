@@ -1,6 +1,7 @@
 // マップ（テクスチャ）の読み込みと管理。
 //   * 表示設定から必要なマップだけを読み込む（ラフネスなどは有効にしたときに初めて読む）
-//   * 同じ画像は 1 回だけ読み、用途ごとのテクスチャ（sRGB・リニア・チャンネル抽出）を使い回す
+//   * 同じ画像は、複数の file ノードが使っていても 1 回だけ読み、画素と GPU の画像を共有する。用途ごとのテクスチャ
+//     （sRGB・リニア・チャンネル抽出）も使い回す。テクスチャの設定（UV の繰り返しなど）は file ノードごとに持つ
 //   * UDIM はタイルごとに管理する
 //   * place2dTexture の繰り返し・オフセット（textures[i].uv。リグで動く値は setPlace2d）をテクスチャに入れる
 import { decodeImage, loadImage, makeTexture } from './textures.js';
@@ -23,9 +24,25 @@ export function neededKinds(st) {
   return out;
 }
 
+/** 読み込み元（source() の戻り値）→ 同じ画像かを見分けるキー。Windows のドライブのパスは、大文字・小文字と区切りの違いを無視する */
+export function imageKey(src) {
+  if (src.packed) return 'package:' + src.packed;
+  const path = String(src.resolved);
+  return 'file:' + (/^[A-Za-z]:[\\/]/.test(path) ? path.replace(/\\/g, '/').toLowerCase() : path);
+}
+
+/** 元のテクスチャと画像を共有する複製。画像は変わらないので、GPU への転送はやり直させない */
+function shareTexture(base) {
+  const version = base.source.version;
+  const t = base.clone();       // clone は画像も更新済みにするので、画像の版だけ戻す
+  t.source.version = version;
+  return t;
+}
+
 export class MapManager {
   constructor() {
-    this.state = new Map();     // key → { status, ti, tile, info, decoded, via, textures: Map, message }
+    this.state = new Map();     // key → { status, ti, tile, info, image, decoded, via, textures: Map, message }
+    this.images = new Map();    // imageKey → { status, decoded, via, message, bases: Map（用途 → 複製の元のテクスチャ）, promise }
     this.token = 0;
     this.data = null;
     this.loading = 0;           // 読み込み中の枚数（評価のプロファイラが、読み込み中のフレームを集計から除くため）
@@ -35,6 +52,7 @@ export class MapManager {
   reset(data) {
     for (const s of this.state.values()) for (const t of s.textures.values()) t.dispose();
     this.state.clear();
+    this.images.clear();
     this.token++;
     this.loading = 0;
     this.data = data;
@@ -108,14 +126,39 @@ export class MapManager {
     return keys;
   }
 
+  /** 画像を読み込む（同じ画像の 2 回目からは、読み込み中・読み込み済みのものを返す）。promise は失敗しても reject しない */
+  image(src, readViaBridge, opts) {
+    const key = imageKey(src);
+    let image = this.images.get(key);
+    if (image) return image;
+    image = { status: 'loading', bases: new Map() };
+    this.images.set(key, image);
+    const load = src.packed
+      ? (opts && opts.readPacked
+        ? opts.readPacked(src.packed).then(async (buf) => ({ decoded: await decodeImage(buf, src.format), via: 'package' }))
+        : Promise.reject(new Error('同梱のテクスチャを読む方法がありません')))
+      : loadImage(src.url, src.resolved, src.format, readViaBridge, opts);
+    image.promise = load.then((r) => {
+      Object.assign(image, { status: 'ok', decoded: r.decoded, via: r.via });
+    }, (err) => {
+      Object.assign(image, { status: 'error', message: String(err && err.message || err) });
+    });
+    return image;
+  }
+
   /**
-   * 足りないマップを読み込む。読み込みが 1 枚終わるたびに onProgress(done, total) を呼ぶ。
+   * 足りないマップを読み込む。画像の読み込みが 1 枚終わるたびに onProgress(done, total) を呼ぶ（同じ画像は 1 枚と数える）。
    * .msv に同梱したもの（packed）は opts.readPacked(name) → ArrayBuffer・Uint8Array の Promise で読む。
-   * @returns 読み込みを始めた枚数
+   * @returns 読み込みを待つ画像の枚数（すべて読み込み済みの画像なら 0）
    */
   ensure(keys, readViaBridge, opts, onProgress, onError) {
     const token = this.token;
-    const jobs = [];
+    const waiting = new Map();  // 画像 → それを使う [key, s] の一覧
+    const settle = (key, s) => {
+      const { status, decoded, via, message } = s.image;
+      Object.assign(s, status === 'ok' ? { status, decoded, via } : { status, message });
+      if (status === 'error' && onError) onError(key, s);
+    };
     for (const key of keys) {
       if (this.state.has(key)) continue;
       const src = this.source(key);
@@ -123,46 +166,37 @@ export class MapManager {
         this.state.set(key, { status: 'missing', ...src, textures: new Map() });
         continue;
       }
-      const s = { status: 'loading', ...src, textures: new Map() };
+      const image = this.image(src, readViaBridge, opts);
+      const s = { status: 'loading', ...src, image, textures: new Map() };
       this.state.set(key, s);
-      jobs.push([key, s]);
+      if (image.status !== 'loading') settle(key, s);
+      else if (waiting.has(image)) waiting.get(image).push([key, s]);
+      else waiting.set(image, [[key, s]]);
     }
     let done = 0;
-    this.loading += jobs.length;
-    for (const [key, s] of jobs) {
-      const load = s.packed
-        ? (opts && opts.readPacked
-          ? opts.readPacked(s.packed).then(async (buf) => ({ decoded: await decodeImage(buf, s.format), via: 'package' }))
-          : Promise.reject(new Error('同梱のテクスチャを読む方法がありません')))
-        : loadImage(s.url, s.resolved, s.format, readViaBridge, opts);
-      load.then((r) => {
+    this.loading += waiting.size;
+    for (const [image, users] of waiting) {
+      image.promise.then(() => {
         if (token !== this.token) return;
-        s.status = 'ok';
-        s.decoded = r.decoded;
-        s.via = r.via;
-      }).catch((err) => {
-        if (token !== this.token) return;
-        s.status = 'error';
-        s.message = String(err && err.message || err);
-        if (onError) onError(key, s);
-      }).finally(() => {
-        if (token !== this.token) return;
+        for (const [key, s] of users) settle(key, s);
         this.loading--;
         this.lastDone = performance.now();
         done++;
-        if (onProgress) onProgress(done, jobs.length);
+        if (onProgress) onProgress(done, waiting.size);
       });
     }
-    return jobs.length;
+    return waiting.size;
   }
 
-  /** 読み込み済みならテクスチャ（用途ごとに 1 回だけ作る） */
+  /** 読み込み済みならテクスチャ（用途ごとに 1 回だけ作る。同じ画像を使うほかのキーとは、画像だけを共有する） */
   texture(key, usage) {
     const s = this.state.get(key);
     if (!s || s.status !== 'ok') return null;
     let t = s.textures.get(usage);
     if (!t) {
-      t = makeTexture(s.decoded, usage);
+      let base = s.image.bases.get(usage);
+      if (!base) s.image.bases.set(usage, base = makeTexture(s.decoded, usage));
+      t = shareTexture(base);
       this.applyUv(t, s.ti);
       s.textures.set(usage, t);
     }

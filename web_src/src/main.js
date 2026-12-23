@@ -1428,6 +1428,7 @@ class ViewerApp {
       }
     }, (key, s) => errors.push(`${s.info.node}: テクスチャを読み込めませんでした（${s.resolved || s.packed + '（パッケージに同梱）'}）: ${s.message}`));
     if (started) this.ui.setMessage(`テクスチャを読み込み中（0 / ${started}）`, 0);
+    else if (errors.length) this.ui.addWarnings(errors);     // 前に読み込めなかった画像を、ほかのマップでも使っている
     this.showTextureState();
     this.applyMaterials();
   }
