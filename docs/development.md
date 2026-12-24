@@ -8,9 +8,11 @@
 MayaSceneViewer/
 ├─ run_viewer.py          スタンドアロン起動
 ├─ install_maya.py        Maya へのドラッグ＆ドロップでシェルフに登録
-├─ packaging/             配る物を作る（exe: PyInstaller の spec・build_exe.py、1 ファイルの HTML: build_html.py、アイコンを作る make_icon.py）
+├─ packaging/             配る物を作る（exe: PyInstaller の spec・build_exe.py、1 ファイルの HTML: build_html.py、アイコンを作る make_icon.py、Claude Desktop の拡張: build_mcpb.py）
 ├─ requirements.txt
 ├─ CLAUDE.md              作業のルール（バージョンを上げる条件と手順）
+├─ ma_viewer_client.py    ほかの Python からビューアを操作する（1 ファイルで使える。docs/api.md）
+├─ mcp/                   AI アプリとの橋渡し（MCP サーバー。Node.js。src/ を build.mjs で server/index.mjs にまとめる）
 ├─ ma_viewer/
 │  ├─ ma_reader.py        .ma の字句解析（文の分割・setAttr の解析）
 │  ├─ ma_scene.py         ノード・属性・接続の保持（リファレンスの読み込み・編集の適用も）
@@ -34,6 +36,7 @@ MayaSceneViewer/
 │  ├─ schema.py           共通 JSON の定義と検証
 │  ├─ package.py          パッケージ（.msv）の書き出しと読み込み（テクスチャの WebP への変換）
 │  ├─ viewer.py           Qt のウィンドウ・WebEngine 表示・読み込みスレッド・Maya 連携
+│  ├─ api/                外部からの操作（操作の表・HTTP サーバー・接続ファイル・受付。docs/api.md の「しくみ」）
 │  ├─ help_dialog.py      操作方法のウィンドウ（ヘルプ → 操作方法。内容は web/help.json）
 │  ├─ app.py / cli.py     起動・コマンドライン（--selftest）
 │  ├─ resources.py        画面ファイル・アイコンの場所を探す（exe の一時展開フォルダにも対応）
@@ -56,6 +59,7 @@ Python と three.js の間は、共通 JSON（`maya-scene-lite` 形式）だけ�
 
 ```
 python -m unittest discover -s tests -p "test_*.py"     # Python（パーサ・行列・抽出器）
+cd mcp && npm ci && npm test                            # AI アプリとの橋渡し（MCP）
 cd web_src && npm install && npm test                   # three.js 側（スキン変形が Maya の式と一致するか、アニメーションの補間・行列、リグの評価等）
 python tests/qt_smoke_test.py                           # Qt ウィンドウの自動操作（画面が必要）
 python tests/qt_gizmo_test.py                           # ハンドル（移動・回転・スケール）をマウス操作で動かす
@@ -82,6 +86,7 @@ python tests/qt_maya_fake_test.py                       # Maya 用ウィンド�
 python tests/qt_animation_test.py                       # アニメーション（2 段階読み込み・タイムライン・読み込み中の中止・JSON の往復）
 python tests/qt_rig_test.py                             # リグ（IK・コンストレイントの再生、コントローラーを動かしたときの追従と元に戻す、キーのないリグ、行列ノード・SC IK、多関節 IK・スプライン IK、カーブの表示と expression、cluster・ドリブンキー・リグの診断）
 python tests/qt_playback_cache_test.py                  # リグの再生キャッシュ（空き時間に作る・ポーズ確認で作り直す・元に戻すと残したものを使う・キーのある値は作り直さない・タイムラインの帯と表示・上限の設定と保存）
+python tests/qt_api_test.py                             # 外部からの操作（接続の守り・開く・探す・表示を変える・画像・出来事・［止める］）
 python tests/qt_load_test.py                            # 読み込み中の動き（前のシーンの再生・再生キャッシュの作成を止める・同じファイルは読み直さない・別のファイルを開くと中止して最後のものだけ読む・失敗しても前のシーンが残る）
 ```
 

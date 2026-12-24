@@ -6,6 +6,7 @@
     mv.show("selection")   # 選択したノード以下だけを表示
     mv.show(None)          # 空のウィンドウを開く（.ma を開く用途）
     mv.show(r"C:/path/scene.ma")
+    mv.show(api=True)      # 外部（AI アプリなど）からの操作を受け付ける（省略時は［設定］→［外部からの操作を許可］のとおり）
     mv.export(r"C:/path/out.msv")   # ウィンドウを開かずに、現在のシーンをパッケージ（.msv）に書き出す
     mv.reload_and_show()   # 開発用: モジュールを読み直してから開く
 """
@@ -24,8 +25,8 @@ def maya_main_window():
     return wrapInstance(int(ptr), QtWidgets.QWidget) if ptr is not None else None
 
 
-def show(load="scene"):
-    """ビューアを開く（既に開いていれば作り直す）。"""
+def show(load="scene", api=None):
+    """ビューアを開く（既に開いていれば作り直す）。api: 外部からの操作を受け付けるか（None なら前回の設定）"""
     global _WINDOW
     from .qt_compat import QtCore, require_webengine
     require_webengine()
@@ -37,6 +38,10 @@ def show(load="scene"):
     win.raise_()
     win.activateWindow()
     _WINDOW = win
+    if api is None:
+        win.start_api_from_settings()
+    elif api:
+        win.set_api_enabled(True)
     if load in ("scene", "selection"):
         QtCore.QTimer.singleShot(0, lambda: win.load_from_maya(load == "selection"))
     elif load and os.path.isfile(str(load)):

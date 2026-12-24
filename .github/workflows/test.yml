@@ -53,6 +53,26 @@ jobs:
           node build.mjs
           git diff --exit-code -- ../ma_viewer/web/viewer.bundle.js
 
+  mcp:                                   # AI アプリとの橋渡し（mcp/）
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mcp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: mcp/package-lock.json
+      - run: npm ci
+      - name: テスト
+        run: npm test
+      - name: まとめた JS がソースと一致するか（違えば node build.mjs をやり直してコミットする）
+        run: |
+          node build.mjs
+          git diff --exit-code -- .
+
   qt:
     if: github.event_name == 'workflow_dispatch' && inputs.qt
     runs-on: ubuntu-latest
