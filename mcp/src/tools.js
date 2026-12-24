@@ -13,7 +13,8 @@ export const INSTRUCTIONS = `Maya Scene Viewer（Maya のシーンを Maya な�
 - はじめに viewer_status で、開いているシーンを確かめます。ノードの名前が分からないときは find_nodes で探します。
 - 形・姿勢・見た目の質問には、look で画像を見て答えます。look は利用者の画面を変えません。利用者に見せたいときだけ set_state を使います。
 - 向きは Y が上。front はキャラクターが +Z を向いているときの正面、left・right はキャラクターから見た左右です。長さの単位はシーンの単位（ふつう cm）、回転は度です。
-- 位置や値は、画像の見た目で推測せず inspect_node で確かめます。
+- 位置や値は、画像の見た目で推測せず inspect_node で確かめます。動き（足滑り・めり込み・急な動き・距離の変化など）は measure で測り、怪しいフレームを look で確かめます。
+- 問題の場所を見つけたら、mark で画面に印を付けると、利用者がクリックでその場所へ移れます。
 - 元のシーンファイルは書き換えません。ポーズの変更はビューアの表示だけです。`;
 
 // ---------------------------------------------------------------- 引数の形
@@ -54,6 +55,30 @@ const viewFields = {
   poses: z.array(pose).optional(),
   take: z.number().int().optional().describe('テイクの番号（-1 はシーンのアニメーション）'),
 };
+const place = z.union([z.string(), z.array(z.number()).length(3), z.object({ node: z.string(), vertex: z.number().int().min(0) })])
+  .describe('場所: ノードの名前・[x, y, z]・{ node: メッシュ, vertex: 頂点の番号 }');
+const frameRange = z.object({ start: z.number().optional(), end: z.number().optional(), step: z.number().positive().optional() }).describe('フレームの範囲（省略時は再生範囲を 1 フレームずつ）');
+const measureItem = z.object({
+  id: z.string().optional().describe('結果と条件で使う名前'),
+  type: z.enum(['position', 'distance', 'angle', 'speed', 'channel', 'lowest'])
+    .describe('position: of の位置 / distance: of と to の距離 / angle: of を頂点に from と to がなす角（肘なら of が肘、from が肩、to が手首）/ speed: of の速さ（長さ / 秒。前のフレームからの動き）/ channel: of の attr の値 / lowest: メッシュ of のいちばん低い頂点の高さ'),
+  of: place, to: place.optional(), from: place.optional(),
+  relative_to: nodeName.optional().describe('position・speed を、このノードから見た値にする'),
+  axis: z.enum(['x', 'y', 'z', 'xy', 'xz', 'yz', 'xyz']).optional().describe('この軸の分だけ（y が高さ、xz が地面の上）'),
+  attr: z.string().optional().describe('channel の属性（tx・ry など）'),
+});
+const markItem = z.object({
+  type: z.enum(['point', 'text', 'line', 'path', 'vertices']).describe('point: 点 / text: 文字 / line: 2 点を結ぶ線 / path: 動きの軌跡 / vertices: 頂点の色'),
+  label: z.string().optional().describe('画面と一覧に出す短い名前'),
+  note: z.string().optional().describe('一覧に出す説明'),
+  frame: z.number().optional().describe('クリックしたときに移るフレーム'),
+  color: z.string().optional().describe('#rrggbb'),
+  at: place.optional().describe('point・text・path の場所（ノードなら動きについていく）'),
+  from: place.optional(), to: place.optional(),
+  frames: frameRange.optional().describe('path の範囲'),
+  mesh: nodeName.optional(), vertices: z.array(z.number().int().min(0)).max(20000).optional(),
+  values: z.array(z.number()).optional().describe('vertices と同じ数の 0〜1（青 → 黄 → 赤）'),
+});
 const view = z.object({ label: z.string().optional().describe('画像に書く見出し'), ...viewFields });
 const lookFields = {
   ...viewFields,
@@ -203,17 +228,55 @@ export function registerTools(server, link, env = process.env) {
   tool('inspect_node', 'ノードを調べる', 'ノードの位置・回転・値・ロック・動かしているもの・スキンなどを調べる。trace を付けると、何が動かしているか（up）・何を動かしているか（down）を、コンストレイント・IK・計算ノードを通してたどる。親が動いて動いているときは、親のノードを調べる。', {
     nodes: z.array(nodeName).min(1).max(20),
     frame: z.number().optional().describe('このフレームでの値（省略時は、いま表示しているフレーム）'),
+    keys: z.boolean().optional().describe('キーの一覧（フレーム・値・接線）も返す'),
+    key_attrs: z.array(z.string()).optional().describe('keys で返す属性（tx・r など）'),
+    key_range: z.array(z.number()).length(2).optional().describe('keys で返すフレームの範囲 [開始, 終了]'),
+    weights: z.object({
+      vertices: z.array(z.number().int().min(0)).max(200).optional().describe('この頂点のウェイト'),
+      joint: nodeName.optional().describe('このジョイントのウェイトが付いた頂点'),
+      mirror: z.boolean().optional().describe('左右で対になる頂点を比べ、差の大きい順に返す'),
+      tolerance: z.number().positive().optional(), limit: z.number().int().min(1).max(300).optional(),
+    }).optional().describe('スキンのウェイト（nodes はメッシュ）。{} ならインフルエンスごとのまとめ'),
     trace: z.enum(['up', 'down']).optional(),
     trace_attr: z.string().optional().describe('この属性からたどる（例 rx・t）'),
     trace_depth: z.number().int().min(1).max(20).optional().describe('たどる段数（既定 4）'),
   }, READ, async (a) => {
     const out = await link.call('nodes.get', { nodes: a.nodes, frame: a.frame });
+    if (a.keys) out.keys = await link.call('anim.keys', { nodes: a.nodes, attrs: a.key_attrs, range: a.key_range });
+    if (a.weights) {
+      out.weights = [];
+      for (const n of a.nodes) out.weights.push(await link.call('skin.weights', { mesh: n, ...a.weights }));
+    }
     if (a.trace) {
       out.trace = [];
       for (const n of a.nodes) out.trace.push(await link.call('rig.trace', { node: n, direction: a.trace, attr: a.trace_attr, depth: a.trace_depth }));
     }
     return reply(out);
   });
+
+  tool('measure', '動きを測る', 'フレームごとの位置・距離・角度・速さ・値を測る。where を付けると、条件に合うフレームの区間だけを探せる（例: 足滑り = 足首の高さ（position・axis y）が低いのに、speed・axis xz が大きい区間。着地した瞬間を除くため min_frames は 2 以上にする）。フレームごとの値は 60 フレームまで返し、それより長いときはまとめ（最小・最大とそのフレーム）と区間だけを返す。画面は変わらない。', {
+    measures: z.array(measureItem).min(1).max(20),
+    frames: frameRange.optional(),
+    where: z.array(z.object({ measure: z.string().describe('measures の id'), above: z.number().optional(), below: z.number().optional() })).optional().describe('すべてに合うフレームを探す'),
+    min_frames: z.number().int().min(1).optional().describe('続いたフレームがこれより短い区間は除く'),
+    gap: z.number().int().min(0).optional().describe('この数までの途切れはつなげる'),
+    values: z.boolean().optional().describe('長くてもフレームごとの値を返す（300 フレームまで）'),
+  }, READ, async (a) => {
+    const out = await link.call('rig.sample', a, 600000);
+    if (out.frames.count > (a.values ? 300 : 60) || a.values === false) {
+      delete out.at;
+      for (const m of out.measures) delete m.values;
+      if (a.values !== false) out.note = 'フレームごとの値は省略しました。frames を絞るか step を大きくすると返します。';
+    }
+    return reply(out);
+  });
+
+  tool('mark', '画面に印を付ける', '利用者の画面に、点・文字・線・動きの軌跡・頂点の色と、クリックでその場所へ移る一覧を出す。前に付けた印は消える（add で残す）。look の画像にも写る。ファイルには保存しない。', {
+    title: z.string().optional().describe('一覧の見出し'),
+    items: z.array(markItem).max(100).optional(),
+    add: z.boolean().optional().describe('前の印を残して足す'),
+    clear: z.boolean().optional().describe('true なら印をすべて消す（ほかの項目は使わない）'),
+  }, CHANGE, async ({ clear, ...a }) => reply(await (clear ? link.call('marks.clear', {}) : link.call('marks.set', { ...a, items: a.items || [] }))));
 
   const capture = async (a, w, h, extra) => {
     const views = toViews(a);

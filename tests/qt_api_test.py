@@ -59,6 +59,77 @@ def raw(info, body, **headers):
     return r.status, json.loads(r.read().decode("utf-8"))
 
 
+# 足が 10〜30 フレームで床（高さ 1 以下）に着き、そのうち 16〜20 フレームだけ X に滑る。anim は「ノード.属性」→ [(フレーム, 値)]
+WALK = {"foot.tx": [(1, 0), (10, 10), (16, 10), (20, 14), (30, 14), (40, 30)],
+        "foot.ty": [(1, 8), (10, 0.5), (30, 0.5), (40, 8)],
+        "body.rz": [(1, 0), (40, 390)]}
+
+
+def write_ma(path, anim):
+    lines = ['//Maya ASCII 2025 scene', 'requires maya "2025";', 'currentUnit -l centimeter -a degree -t film;',
+             'createNode transform -n "root";', 'createNode joint -n "body" -p "root";', '\tsetAttr ".t" -type "double3" 0 20 0 ;',
+             'createNode joint -n "foot" -p "root";']
+    for i, (plug, keys) in enumerate(anim.items()):
+        attr = plug.split(".")[1]
+        lines += ['createNode animCurveT%s -n "c%d";' % ("A" if attr[0] == "r" else "L", i), '\tsetAttr ".tan" 2;',
+                  '\tsetAttr -s %d ".ktv[0:%d]" %s;' % (len(keys), len(keys) - 1, " ".join("%g %g" % k for k in keys)),
+                  'connectAttr "c%d.o" "%s";' % (i, plug)]
+    lines += ['createNode script -n "conf";', '\tsetAttr ".b" -type "string" "playbackOptions -min 1 -max 40 -ast 1 -aet 40 ";', '\tsetAttr ".st" 6;']
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return path
+
+
+def measure(v, win, gui):
+    """測る・示す: rig.sample・anim.keys・skin.weights・marks"""
+    v.scene.open(path=write_ma(os.path.join(TMP, "walk.ma"), WALK))
+    before, img0 = v.state.get(), v.image.capture(width=320, height=240)["data"]
+    r = v.rig.sample(measures=[{"id": "h", "type": "position", "of": "foot", "axis": "y"}, {"id": "slide", "type": "speed", "of": "foot", "axis": "xz"},
+                               {"id": "p", "type": "position", "of": "foot"}, {"id": "rz", "type": "channel", "of": "body", "attr": "rz"},
+                               {"id": "d", "type": "distance", "of": "foot", "to": "body"},
+                               {"id": "a", "type": "angle", "of": [0, 0, 0], "from": [1, 0, 0], "to": "body"}],
+                     where=[{"measure": "h", "below": 1}, {"measure": "slide", "above": 1}], min_frames=2)
+    m = {x["id"]: x for x in r["measures"]}
+    check([(x["start"], x["end"]) for x in r["intervals"]] == [(17, 20)] and abs(r["intervals"][0]["slide"]["max"] - 24) < 1e-3,
+          "足滑りの区間だけを見つける: %s" % r["intervals"])
+    check(m["h"]["min"]["frame"] == 10 and abs(m["h"]["min"]["value"] - 0.5) < 1e-4 and abs(m["rz"]["last"] - 390) < 1e-3 and abs(m["a"]["last"] - 90) < 1e-3,
+          "高さ・値（360 度を超えても続く）・角度")
+    where = v.nodes.get(nodes="foot", frame=18)["nodes"][0]["world"]["position"]
+    at = r["at"].index(18)
+    check(all(abs(a - b) < 1e-3 for a, b in zip(m["p"]["values"][at], where)), "画面の値と同じ: %s" % where)
+    check(v.state.get() == before and v.image.capture(width=320, height=240)["data"] == img0, "測っても、画面は変わらない")
+    check(not v.app.info()["load"].get("error") and gui(lambda: win.a_undo.isEnabled()) is False, "測っても、元に戻す履歴は増えない")
+    check("values" not in v.rig.sample(measures=[{"type": "position", "of": "foot"}], values=False)["measures"][0], "まとめだけを返す")
+    fails("invalid_params", lambda: v.rig.sample(measures=[{"type": "position", "of": "foot"}], where=[{"measure": "x", "above": 1}]), "ない測り方の条件")
+    fails("invalid_params", lambda: v.rig.sample(measures=[{"type": "distance", "of": "foot"}]), "足りない引数")
+
+    k = v.anim.keys(nodes=["foot"], attrs=["tx"], range=[10, 20])["curves"]
+    check(len(k) == 1 and [x[:2] for x in k[0]["keys"]] == [[10, 10], [16, 10], [20, 14]] and k[0]["keys"][0][2] == "linear" and k[0]["count"] == 6, "キーを返す: %s" % k)
+
+    r = v.marks.set(title="足滑り", items=[{"type": "path", "at": "foot", "label": "足"}, {"type": "point", "at": "foot", "frame": 18, "label": "滑り 24/秒", "note": "説明"},
+                                          {"type": "line", "from": "foot", "to": "body"}])
+    check(r["count"] == 3 and v.image.capture(width=320, height=240)["data"] != img0, "印は画像にも写る")
+    fails("node_not_found", lambda: v.marks.set(items=[{"type": "point", "at": "foot"}, {"type": "point", "at": "nai"}]), "誤りがあれば")
+    ui = js(gui, win, "(()=>{const e=document.getElementById('marks-panel');return JSON.stringify({n:e.querySelectorAll('li').length,t:e.textContent})})()")
+    check(ui["n"] == 3 and "足滑り" in ui["t"] and "18 f" in ui["t"], "前の印は残り、一覧に出る: %s" % ui)
+    js(gui, win, "document.querySelectorAll('#marks-panel li button')[1].click()")
+    st = v.state.get()
+    check(st["frame"] == 18 and st["selection"] == ["|root|foot"], "一覧をクリックすると、そのフレームとノードへ移る")
+    js(gui, win, "document.querySelector('#api-panel [data-act=restore]').click()")
+    check(js(gui, win, "document.getElementById('marks-panel').hidden") is True and v.marks.clear()["cleared"] == 0, "操作の前に戻すと、印も消える")
+
+    v.scene.open(path=SAMPLE("sample_arm.ma"))
+    mesh = [n["path"] for n in v.nodes.find(type="mesh")["nodes"] if v.nodes.get(nodes=n["path"])["nodes"][0]["meshes"][0].get("skin")][0]
+    w = v.skin.weights(mesh=mesh)
+    check(w["influences"] and w["problems"]["no_weight"] >= 0, "ウェイトのまとめ: %s" % w["influences"][0])
+    one = v.skin.weights(mesh=mesh, joint=w["influences"][0]["joint"], limit=3)
+    vs = [x[0] for x in one["weights"]]
+    got = v.skin.weights(mesh=mesh, vertices=vs)["weights"][0]
+    check(one["influenced"] == w["influences"][0]["vertices"] and abs(sum(x["weight"] for x in got["weights"]) - 1) < 1e-3, "ジョイント・頂点ごとのウェイト")
+    check(v.marks.set(items=[{"type": "vertices", "mesh": mesh, "vertices": vs, "values": [0, 0.5, 1]}])["count"] == 1, "頂点に色を付ける")
+    fails("no_animation", lambda: v.rig.sample(measures=[{"type": "position", "of": mesh}]), "アニメーションがない")
+
+
 def scenario(win, gui):
     """gui(func): 画面のスレッドで実行して、結果を返す"""
     v = mvc.connect()
@@ -150,7 +221,7 @@ def scenario(win, gui):
 
     img = v.image.capture(width=200, height=150, state={"frame": 5, "settings": {"joints": True, "xray": True},
                                                           "camera": {"mode": "fit", "direction": "front"}, "poses": [{"path": "q_ctrl", "r": [40, 0, 0]}]})
-    check(png_size(base64.b64decode(img["data"])) == (200, 150), "指定した大きさの画像")
+    check(png_size(base64.b64decode(img["data"])) == (200, 150) and img["frame"] == 5, "指定した大きさの画像")
     check(v.state.get() == before and v.image.capture(width=320, height=240)["data"] == img0, "一時的な見た目で撮ったあと、状態も画像も元のまま")
     check(gui(lambda: win.a_undo.isEnabled()) is False, "画像を撮っても、元に戻す履歴は増えない")
     many = v.image.capture(width=160, height=120, views=[{"label": x, "state": {"camera": {"mode": "fit", "direction": x}}} for x in ("front", "left", "top")])
@@ -197,6 +268,7 @@ def scenario(win, gui):
     time.sleep(0.3)
     check(v.state.set(frame=3)["state"]["frame"] == 3, "［再開する］で、また操作できる")
 
+    measure(v, win, gui)
     check(v.scene.close()["closed"] and v.app.info()["load"]["state"] == "none", "シーンを閉じる")
     gui(lambda: win.set_api_enabled(False))
     check(not os.listdir(os.environ["MA_VIEWER_API_DIR"]), "許可をやめると、接続ファイルを消す")

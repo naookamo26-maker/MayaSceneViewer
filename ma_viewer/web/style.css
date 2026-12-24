@@ -901,3 +901,23 @@ body.sequencer-collapsed #sequencer .seq-body { display: none; }
 #api-panel[data-state="busy"] .api-dot { background: var(--joint); }
 #api-panel[data-state="stopped"] .api-dot { background: #e5675b; }
 #api-panel .btn { flex: none; }
+
+/* 画面の印の一覧（外部からの操作 marks.set） */
+#marks-panel {
+  position: absolute; left: 10px; top: 52px; z-index: 5; width: 230px; max-width: calc(100% - 20px); max-height: 45%;
+  display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 6px; background: var(--chrome); color: var(--text); font-size: 12px;
+}
+#marks-panel[hidden], #marks-panel.folded ul { display: none; }
+#marks-panel header { display: flex; align-items: center; flex: none; }
+#marks-panel button { border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+#marks-panel button:hover { background: rgba(255, 255, 255, 0.07); }
+#marks-panel .marks-fold { flex: 1; min-width: 0; padding: 7px 4px 7px 10px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#marks-panel .marks-fold::before { content: '▾ '; }
+#marks-panel.folded .marks-fold::before { content: '▸ '; }
+#marks-panel .marks-close { flex: none; padding: 7px 10px; }
+#marks-panel ul { margin: 0; padding: 0 0 4px; list-style: none; overflow-y: auto; }
+#marks-panel li button { display: grid; grid-template-columns: 10px 1fr auto; gap: 2px 8px; align-items: center; width: 100%; padding: 5px 10px; }
+#marks-panel .marks-dot { width: 9px; height: 9px; border-radius: 50%; }
+#marks-panel .marks-name { overflow: hidden; text-overflow: ellipsis; }
+#marks-panel .marks-frame { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+#marks-panel .marks-note { grid-column: 2 / -1; color: var(--text-dim); }

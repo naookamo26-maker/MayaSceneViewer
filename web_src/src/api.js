@@ -5,7 +5,9 @@
 import { Vector2 } from 'three';
 import { ApiError, applyState, describeState, invalid, NodeNames, restoreView, snapshotView, stateContext, validateState } from './apiState.js';
 import { findNodes, nodeDetails, sceneInfo, traceRig } from './apiQueries.js';
+import { keysOf, sample, skinWeights } from './apiMeasure.js';
 import { ApiPanel } from './apiPanel.js';
+import { Marks } from './marks.js';
 
 const MAX_SIDE = 4096;
 const MAX_PIXELS = 4096 * 4096;
@@ -13,7 +15,7 @@ const TEXTURE_WAIT_MS = 15000;
 const SESSION_MS = 5 * 60 * 1000;
 const DEFAULT_BACKGROUND = '#3a424a';
 /** 表示を変える操作（最初の 1 回の前に、いまの表示を写しておく。［AI の操作の前に戻す］で戻す） */
-const CHANGES = new Set(['state.set', 'view.frame']);
+const CHANGES = new Set(['state.set', 'view.frame', 'marks.set']);
 
 export class ViewerApi {
   constructor(app) {
@@ -25,11 +27,17 @@ export class ViewerApi {
     this.lastChange = 0;            // 最後に表示を変えた操作の時刻
     this.frameTimer = null;
     this.panel = new ApiPanel(this);
+    this.marks = new Marks(this);   // 画面の印
     this.methods = {
       'scene.info': (p) => sceneInfo(app, p),
       'nodes.find': (p) => findNodes(app, this.nodeNames(), p),
       'nodes.get': (p) => this.nodesGet(p),
       'rig.trace': (p) => traceRig(app, this.nodeNames(), p),
+      'rig.sample': (p) => sample(this, p),
+      'anim.keys': (p) => keysOf(this, p),
+      'skin.weights': (p) => skinWeights(this, p),
+      'marks.set': (p) => this.marks.set(p),
+      'marks.clear': () => ({ cleared: this.marks.clear() }),
       'state.get': () => describeState(app),
       'state.set': (p) => this.setState(p),
       'view.frame': (p) => this.setState({ camera: { mode: 'fit', nodes: p.nodes === undefined ? [] : [].concat(p.nodes), direction: p.direction, margin: p.margin } }),
@@ -143,7 +151,7 @@ export class ViewerApi {
     const temporary = views.some((v) => v.plan);
     const snap = temporary ? snapshotView(app) : null;
     const r = app.renderer, ratio = r.getPixelRatio(), size = r.getSize(new Vector2());
-    let waited = false;
+    let waited = false, shown = null;                             // shown: 写したフレーム（いくつか並べたときは null）
     this.quiet++;
     try {
       for (let i = 0; i < views.length; i++) {
@@ -156,6 +164,7 @@ export class ViewerApi {
           if (app.data !== snap.data) throw new ApiError('scene_changed', '画像を撮るあいだに、シーンが変わりました。');
         }
         this.renderInto(ctx, x, y, w, h);
+        shown = views.length === 1 && app.clip ? app.frame : null;
         if (views.length > 1 || v.label) label(ctx, v.label || String(i + 1), x, y, w, h, views.length > 1);
       }
     } finally {
@@ -165,7 +174,7 @@ export class ViewerApi {
       app.resize();                                              // 画面の大きさに戻して描き直す
     }
     const url = format === 'jpeg' ? out.toDataURL('image/jpeg', Math.min(Math.max(p.quality ?? 0.9, 0.1), 1)) : out.toDataURL('image/png');
-    const res = { width: out.width, height: out.height, format, frame: app.clip ? app.frame : null, data: url.slice(url.indexOf(',') + 1) };
+    const res = { width: out.width, height: out.height, format, frame: shown, data: url.slice(url.indexOf(',') + 1) };
     if (app.maps && app.maps.loading > 0) res.notes = ['テクスチャの一部をまだ読み込んでいます。'];
     return res;
   }
@@ -178,7 +187,6 @@ export class ViewerApi {
       app.setCanvasSize(w, h, 1);
       app.camera.aspect = w / h;
       app.camera.updateProjectionMatrix();
-      if (this.marks) this.marks.sync();
       app.render();
       ctx.drawImage(app.renderer.domElement, x, y, w, h);
     } finally {
@@ -236,6 +244,7 @@ export class ViewerApi {
   /** 最初の操作の前の表示に戻す。戻すものがなければ false */
   restore() {
     const ok = this.canRestore && restoreView(this.app, this.before);
+    if (ok) this.marks.clear();
     this.before = null;
     if (ok) this.app.ui.setMessage('AI の操作の前の表示に戻しました', 5000);
     this.panel.update();
@@ -246,6 +255,7 @@ export class ViewerApi {
   sceneCleared() {
     this.names = null;
     this.before = null;
+    this.marks.clear();
     this.panel.update();
   }
 }

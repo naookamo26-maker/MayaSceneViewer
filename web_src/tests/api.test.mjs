@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { fitDistance, NodeNames, validateState } from '../src/apiState.js';
 import { nameMatcher } from '../src/apiQueries.js';
 
+import { compareMirror, frameList, mirrorNames, runs, summarize, unwrap } from '../src/apiMeasure.js';
+
 const node = (path) => ({ path, name: path.split('|').pop(), type: 'joint' });
 const data = {
   nodes: ['|rig', '|rig|L_wrist_jnt', '|rig|R_wrist_jnt', '|rig|a', '|rig|b', '|rig|a|end', '|rig|b|end', '|rig|ch:hand'].map(node),
@@ -62,4 +64,43 @@ test('合わせる距離: 箱の角がすべて画面に入り、どれかは端
     }
     assert.ok(Math.abs(max - 1) < 1e-3, `${dir} ${aspect}: ${max}`);
   }
+});
+
+test('フレームの範囲・区間・まとめ・角度のつなぎ', () => {
+  const clip = { start: 1, end: 4 };
+  assert.deepEqual(frameList(undefined, clip), [1, 2, 3, 4]);
+  assert.deepEqual(frameList({ step: 0.5, end: 2 }, clip), [1, 1.5, 2]);
+  assert.deepEqual(frameList([5, 1], clip), [1, 5]);
+  for (const bad of [{ stop: 3 }, { step: 0 }, { start: 9 }, [], { end: 1e9 }]) fails('invalid_params', () => frameList(bad, clip));
+  const f = [0, 1, 1, 0, 1, 0, 0, 1].map(Boolean);
+  assert.deepEqual(runs(f), [{ from: 1, to: 2 }, { from: 4, to: 4 }, { from: 7, to: 7 }]);
+  assert.deepEqual(runs(f, 2), [{ from: 1, to: 2 }]);
+  assert.deepEqual(runs(f, 1, 1), [{ from: 1, to: 4 }, { from: 7, to: 7 }]);
+  const s = summarize([1, 2, 3], [null, 4, -2]);
+  assert.deepEqual([s.min, s.max, s.mean], [{ value: -2, frame: 3 }, { value: 4, frame: 2 }, 1]);
+  assert.deepEqual(unwrap([170, -170, 170, null, 5]), [170, 190, 170, null, 5]);
+});
+
+test('左右を入れ替えた名前', () => {
+  const swap = (n) => mirrorNames(n);
+  assert.ok(swap('L_wrist_jnt').includes('R_wrist_jnt'));
+  assert.ok(swap('ch:arm_l').includes('ch:arm_r'));
+  assert.ok(swap('leftArm').includes('rightArm'));
+  assert.ok(swap('mixamorig:RightHand').includes('mixamorig:LeftHand'));
+  assert.ok(swap('armLeft').includes('armRight'));
+  assert.deepEqual(swap('spine_01'), []);
+  assert.deepEqual(swap('collar'), []);
+});
+
+test('ウェイトの左右の比較: 差のある頂点だけを、大きい順に返す', () => {
+  const P = [1, 0, 0, -1, 0, 0, 2, 0, 0, -2, 0, 0, 0, 1, 0, 3, 3, 0];       // 1↔2 番目・3↔4 番目が対、5 番目は中心、6 番目は対がない
+  const W = [[[0, 1]], [[1, 1]], [[0, 0.8], [2, 0.2]], [[1, 0.5], [2, 0.5]], [[0, 0.5], [1, 0.5]], [[2, 1]]];
+  const offsets = [0]; const slots = [], values = [];
+  for (const w of W) { for (const [s, x] of w) { slots.push(s); values.push(x); } offsets.push(slots.length); }
+  const attr = { isBufferAttribute: true, getX: (i) => P[i * 3], getY: (i) => P[i * 3 + 1], getZ: (i) => P[i * 3 + 2] };
+  const e = { vertexCount: 6, firstRender: [0, 1, 2, 3, 4, 5], geometry: { attributes: { position: attr } }, skin: { offsets, slots, values },
+    data: { skin: { geomMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] } } };
+  const r = compareMirror(e, [{ name: 'L_a' }, { name: 'R_a' }, { name: 'root' }], { limit: 10, tolerance: 0.01, top: (v) => v });
+  assert.deepEqual([r.pairs, r.unpaired, r.different], [3, 1, 1]);
+  assert.deepEqual([r.differences[0].vertex, r.differences[0].mirror, r.differences[0].difference], [2, 3, 0.3]);
 });

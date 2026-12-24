@@ -53,7 +53,9 @@ claude mcp add --transport stdio maya-scene-viewer -- node C:/tools/maya_ma_view
 | `viewer_status` | 開いているシーンの概要・読み込みの状態・いまの表示 |
 | `open_scene` | シーンを開く（ビューアが動いていなければ起動する） |
 | `find_nodes` | 名前・種類・役割（IK コントローラーなど）でノードを探す |
-| `inspect_node` | 位置・値・ロック・スキンなどと、何が動かしているか（コンストレイント・IK・計算ノードをたどる） |
+| `inspect_node` | 位置・値・ロック・キー・スキンのウェイト（左右の比較も）などと、何が動かしているか（コンストレイント・IK・計算ノードをたどる） |
+| `measure` | 動きを測る（位置・距離・角度・速さ・値・メッシュのいちばん低い点）。条件に合うフレームの区間を探す |
+| `mark` | 画面に点・線・軌跡・文字・頂点の色を付け、クリックでその場所へ移る一覧を出す |
 | `look` | 好きな向き・フレーム・表示の設定の画像を見る（いくつか並べられる）。利用者の画面は変わらない |
 | `set_state` | 利用者の画面を変える（フレーム・視点・表示・選択・ポーズなど） |
 | `export_file` | 書き出し用のフォルダに保存する（同じ名前があれば番号を付ける。上書きしない） |
@@ -62,6 +64,8 @@ claude mcp add --transport stdio maya-scene-viewer -- node C:/tools/maya_ma_view
 
 - 「いま開いているシーンを、正面・横・上から見て説明して」
 - 「右手首を動かしているのは何？　たどって教えて」
+- 「左足が滑っているフレームを探して、印を付けて」
+- 「ウェイトが左右で違う頂点を見せて」
 - 「1・12・24 フレームのポーズを並べた画像を書き出して」
 
 元のシーンファイル（.ma・.msv）は書き換えません。プログラムを送り込んで実行させる操作はありません。
@@ -89,7 +93,7 @@ print(v.nodes.get(nodes=["L_wrist_jnt"], frame=12)["nodes"][0]["world"]["positio
 |---|---|
 | `invalid_params` | 引数の間違い（`param` に項目、`allowed` に使える値） |
 | `node_not_found`・`node_ambiguous` | ノードがない・1 つに決まらない（`candidates` に候補） |
-| `no_scene`・`loading`・`no_animation` | シーンを開いていない・読み込み中・アニメーションがない |
+| `no_scene`・`loading`・`no_animation`・`no_skin` | シーンを開いていない・読み込み中・アニメーションがない・スキンがない |
 | `load_failed`・`superseded` | 読み込めなかった・待っている間に別のファイルを開いた |
 | `file_not_found`・`file_exists`・`file_error` | ファイルがない・同じ名前がある（`overwrite=True` で上書き）・書けない |
 | `scene_changed` | `expect_scene` の番号と違うシーンになっている |
@@ -116,6 +120,40 @@ v.state.set(
 カメラは `free`（`position`・`target`・`fov`）、`scene`（シーンのカメラ。`path`）、`fit`（`nodes` が収まる位置。省略すると見えているもの全体）の 3 つです。向きの `left`・`right` は、+Z を向いたキャラクターから見た左右です。
 
 `image.capture` に `state` か `views` を渡すと、その見た目で撮ってから画面を元に戻します。画面には途中の様子は出ません。元に戻す（Ctrl+Z）の履歴にも残りません。
+
+### 動きを測る・印を付ける
+
+```python
+r = v.rig.sample(
+    measures=[{"id": "height", "type": "position", "of": "L_ankle_jnt", "axis": "y"},      # 高さ
+              {"id": "slide", "type": "speed", "of": "L_ankle_jnt", "axis": "xz"}],        # 地面の上での速さ（長さ / 秒）
+    where=[{"measure": "height", "below": 9}, {"measure": "slide", "above": 5}], min_frames=2)
+v.marks.set(title="足滑り", items=[{"type": "path", "at": "L_ankle_jnt", "label": "左足首"}] + [
+    {"type": "point", "at": "L_ankle_jnt", "frame": x["slide"]["max_frame"], "label": "滑り %d〜%d" % (x["start"], x["end"])}
+    for x in r["intervals"]])
+```
+
+| 測るもの（`type`） | 引数 | 値 |
+|---|---|---|
+| `position` | `of`・`relative_to`・`axis` | 位置。`relative_to` のノードがあれば、そこから見た位置 |
+| `speed` | `of`・`relative_to`・`axis` | 前のフレームからの動きの速さ（長さ / 秒） |
+| `distance` | `of`・`to`・`axis` | 2 点の距離 |
+| `angle` | `of`・`from`・`to` | `of` を頂点にした角度（度） |
+| `channel` | `of`・`attr` | ノードの値（`tx`〜`sz` か、キーのある属性） |
+| `lowest` | `of`（メッシュ） | いちばん低い頂点の高さ（変形したあと） |
+
+場所（`of`・`to`・`at` など）は、ノードの名前・`[x, y, z]`・`{"node": メッシュ, "vertex": 番号}` のどれかです。`axis` は `x`・`y`・`z` の組み合わせ（`"xz"` など）で、省略すると 3 軸です。
+値は、画面と同じ評価で求めます（リグ・いまのテイク・ポーズ確認で動かした分・スキンの変形を含みます）。測っても画面は変わりません。
+着地した瞬間は、そのフレームの速さに空中での動きが入ります。足滑りを探すときは `min_frames` を 2 以上にしてください。
+
+| 印（`type`） | 引数 |
+|---|---|
+| `point`・`text` | `at`（ノード・頂点なら、動きについていく）。`point` は `size` も |
+| `line` | `from`・`to` |
+| `path` | `at`・`frames`（付けたときの動きの軌跡。あとで動きを変えても、軌跡は変わらない） |
+| `vertices` | `mesh`・`vertices`・`values`（0〜1。青 → 黄 → 赤）・`size` |
+
+どの印にも `label`・`note`・`color`（`#rrggbb`）・`frame`（一覧をクリックしたときに移るフレーム）を付けられます。印は `image.capture` の画像にも写り、ファイルには保存しません。
 
 ### 出来事を待つ
 
@@ -203,6 +241,56 @@ while True:
 | `depth` | 整数 | たどる段数（既定 4、最大 20） |
 | `limit` | 整数 | 返すノードの数の上限（既定 60、最大 500） |
 
+### `rig.sample`
+
+動きを測る: フレームごとの位置・距離・角度・速さなどと、条件に合う区間（画面は変えない）。
+
+| 引数 | 型 | 説明 |
+|---|---|---|
+| `measures`（必須） | 配列 | 測るもの [{id, type, …}]。type は position・distance・angle・speed・channel・lowest |
+| `frames` | オブジェクト・配列 | {start, end, step} か、フレームの配列（省略時は再生範囲） |
+| `where` | 配列 | 条件 [{measure: id, above, below}]。すべてに合うフレームの区間を intervals に返す |
+| `min_frames` | 整数 | 区間として数える、続いたフレームの数（既定 1） |
+| `gap` | 整数 | この数までの途切れはつなげて 1 つの区間にする（既定 0） |
+| `values` | true・false | フレームごとの値も返す（既定 true。false なら、まとめと区間だけ） |
+
+### `anim.keys`
+
+ノードを動かすキー（フレーム・値・接線の種類）。
+
+| 引数 | 型 | 説明 |
+|---|---|---|
+| `nodes`（必須） | 配列・文字列 | ノード（パスか、1 つに決まる名前）の一覧（最大 100） |
+| `attrs` | 配列 | 属性（tx・ry など。t・r・s なら 3 成分） |
+| `range` | 配列 | この範囲のキーだけ [開始, 終了] |
+
+### `skin.weights`
+
+スキンのウェイト。何も付けなければインフルエンスごとのまとめ。
+
+| 引数 | 型 | 説明 |
+|---|---|---|
+| `mesh`（必須） | 文字列 | メッシュ（メッシュか transform の名前） |
+| `vertices` | 配列 | この頂点のウェイトを返す（番号の配列、最大 1000） |
+| `joint` | 文字列 | このジョイントのウェイトが付いた頂点を、大きい順に返す |
+| `mirror` | true・false | 左右（バインド時の X の正負）で対になる頂点を比べ、差の大きい順に返す |
+| `tolerance` | 数 | mirror で、差があるとみなす大きさ（既定 0.01） |
+| `limit` | 整数 | 返す数（既定 50、最大 1000） |
+
+### `marks.set`
+
+画面に印を付け、クリックでその場所へ移る一覧を出す（前の印は消える。印はファイルに保存しない）。［止める］のあいだは使えません。
+
+| 引数 | 型 | 説明 |
+|---|---|---|
+| `items`（必須） | 配列 | 印 [{type, label, note, color, frame, …}]。type は point・text・line・path・vertices |
+| `title` | 文字列 | 一覧の見出し |
+| `add` | true・false | 前の印を残して足す |
+
+### `marks.clear`
+
+印を消す。［止める］のあいだは使えません。
+
 ### `state.get`
 
 いまの表示の状態（設定・カメラ・フレーム・表示・ポーズ・選択）。
@@ -273,6 +361,6 @@ while True:
 
 - `ma_viewer/api/methods.py` … 操作の表（名前・引数・説明）。操作を足すときは、ここと実行する側に書き、`python tools/make_api_doc.py` でこのページを直します。
 - `ma_viewer/api/server.py` … HTTP サーバー、`discovery.py` … 接続ファイル、`dispatcher.py` … 受付（画面のスレッドで順に実行。読み込みの完了待ち・ファイル・出来事）。
-- `web_src/src/api.js` … 画面側の入り口。`apiState.js`（表示の状態）、`apiQueries.js`（シーンのことを答える）、`apiPanel.js`（操作中の表示）。
+- `web_src/src/api.js` … 画面側の入り口。`apiState.js`（表示の状態）、`apiQueries.js`（シーンのことを答える）、`apiMeasure.js`（動き・キー・ウェイトを測る）、`marks.js`（画面の印）、`apiPanel.js`（操作中の表示）。
 - `mcp/` … AI アプリとの橋渡し（MCP サーバー。Node.js）。変えたら `cd mcp && npm ci && node build.mjs && npm test` をして、`server/index.mjs` もコミットします。
 - テスト: `tests/test_api.py`・`web_src/tests/api.test.mjs`・`mcp/tests/`・`tests/qt_api_test.py`（画面を通す）。
