@@ -151,7 +151,7 @@ export class ViewerApi {
     const temporary = views.some((v) => v.plan);
     const snap = temporary ? snapshotView(app) : null;
     const r = app.renderer, ratio = r.getPixelRatio(), size = r.getSize(new Vector2());
-    let waited = false;
+    let waited = false, shown = null;                             // shown: 写したフレーム（いくつか並べたときは null）
     this.quiet++;
     try {
       for (let i = 0; i < views.length; i++) {
@@ -164,6 +164,7 @@ export class ViewerApi {
           if (app.data !== snap.data) throw new ApiError('scene_changed', '画像を撮るあいだに、シーンが変わりました。');
         }
         this.renderInto(ctx, x, y, w, h);
+        shown = views.length === 1 && app.clip ? app.frame : null;
         if (views.length > 1 || v.label) label(ctx, v.label || String(i + 1), x, y, w, h, views.length > 1);
       }
     } finally {
@@ -173,7 +174,7 @@ export class ViewerApi {
       app.resize();                                              // 画面の大きさに戻して描き直す
     }
     const url = format === 'jpeg' ? out.toDataURL('image/jpeg', Math.min(Math.max(p.quality ?? 0.9, 0.1), 1)) : out.toDataURL('image/png');
-    const res = { width: out.width, height: out.height, format, frame: app.clip ? app.frame : null, data: url.slice(url.indexOf(',') + 1) };
+    const res = { width: out.width, height: out.height, format, frame: shown, data: url.slice(url.indexOf(',') + 1) };
     if (app.maps && app.maps.loading > 0) res.notes = ['テクスチャの一部をまだ読み込んでいます。'];
     return res;
   }
