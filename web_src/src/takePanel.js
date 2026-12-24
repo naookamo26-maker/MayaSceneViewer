@@ -6,6 +6,7 @@
 //   ファイルを一覧にドラッグ＆ドロップするとテイクとして足す
 //   当てる先: 候補が複数（名前空間が複数・名前空間のない同じリグが複数）なら、行の一覧で選ぶ
 //   並べ替え: 行をドラッグ、または Alt+↑↓
+import { getPref, setPref } from './prefs.js';
 import { takeFrames, takeTargetLabel } from './takes.js';
 
 const $ = (id) => document.getElementById(id);
@@ -138,8 +139,7 @@ export class TakePanel {
         e.stopPropagation();
       });
     }
-    let saved = null;
-    try { saved = localStorage.getItem('msv.rightTab'); } catch (err) { saved = null; }
+    const saved = getPref('msv.rightTab');
     if (saved && $(saved)) this.showTab(saved, false);
   }
 
@@ -158,7 +158,7 @@ export class TakePanel {
     if (title) title.textContent = tab.firstChild ? tab.firstChild.textContent : '';
     // 右パネルの幅は、タブごとに覚えた幅にする（ui.js の bindRightResizer）
     if (this.app.ui && this.app.ui.applyRightTabWidth) this.app.ui.applyRightTabWidth(id);
-    if (remember) { try { localStorage.setItem('msv.rightTab', id); } catch (err) { /* 保存できなくてもよい */ } }
+    if (remember) setPref('msv.rightTab', id);
   }
 
   get takesShown() { return !!this.root && !this.root.hidden; }

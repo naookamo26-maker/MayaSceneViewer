@@ -138,7 +138,8 @@ class Bridge(QtCore.QObject):
         self.importTakesSignal.emit()
 
     # JS から保存・読み戻しできる設定（キー → QSettings のキー）
-    SAVED_SETTINGS = {"playbackCacheMB": "viewer/playbackCacheMB"}
+    SAVED_SETTINGS = {"playbackCacheMB": "viewer/playbackCacheMB",
+                      "ui": "viewer/ui"}            # 画面の好み（JSON。右パネルの幅・表示の設定。web_src/src/prefs.js）
     # 以前の版が保存していた、いまは使わない設定（起動時に消す）: 再生キャッシュの精度・3 ボーン以上の IK の解き方
     DROPPED_SETTINGS = ("viewer/playbackCachePrecision", "viewer/ikChainSolver")
 
@@ -257,6 +258,7 @@ class ViewerWidget(QtWidgets.QWidget):
         self.channel.registerObject("bridge", self.bridge)
         self.page.setWebChannel(self.channel)
         self.has_channel = self._inject_qwebchannel()
+        self._inject_prefs()
 
         self.bridge.selectedSignal.connect(self.nodeSelected)
         self.bridge.historySignal.connect(self.historyChanged)
@@ -298,6 +300,22 @@ class ViewerWidget(QtWidgets.QWidget):
         script.setRunsOnSubFrames(False)
         self.page.scripts().insert(script)
         return True
+
+    def _inject_prefs(self):
+        """保存した画面の好み（右パネルの幅・表示の設定）を、ページができる前に window.__msvPrefs として渡す。
+        ページの localStorage は終了すると消えるので、QSettings に保存する（変えた分は Bridge.saveSetting の "ui" で届く）"""
+        try:
+            prefs = json.loads(self.bridge.loadSetting("ui") or "{}")
+        except ValueError:
+            prefs = {}
+        script = QWebEngineScript()
+        script.setName("prefs")
+        script.setSourceCode("window.__msvPrefs = %s;" % json.dumps(prefs if isinstance(prefs, dict) else {}))
+        world = QWebEngineScript.ScriptWorldId.MainWorld
+        script.setWorldId(world.value if hasattr(world, "value") else int(world))
+        script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+        script.setRunsOnSubFrames(False)
+        self.page.scripts().insert(script)
 
     def _on_load_finished(self, ok):
         if not ok:
@@ -670,6 +688,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.setObjectName("MayaSceneViewerWindow")
         self.resize(1440, 880)
+        self._restore_geometry()
         self.setAcceptDrops(True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
 
@@ -815,6 +834,9 @@ class ViewerWindow(QtWidgets.QMainWindow):
         ms.addAction(self.a_anim)
         ms.addAction(self.a_refs)
         ms.addSeparator()
+        ms.addAction(self._act("表示の設定を既定に戻す", self.reset_view_settings,
+                               tip="ワイヤー・ジョイントなど、次の起動でも使うために覚えた表示の設定を、最初の状態に戻す"))
+        ms.addSeparator()
         mc = ms.addMenu("変換結果のキャッシュ")
         mc.addAction(self.a_cache)
         mc.addSeparator()
@@ -901,6 +923,10 @@ class ViewerWindow(QtWidgets.QMainWindow):
 
     def copy_warnings(self):
         QtWidgets.QApplication.clipboard().setText(self.viewer.warnings_text if self.viewer.warnings else "")
+
+    def reset_view_settings(self):
+        """［設定］→［表示の設定を既定に戻す］"""
+        self.viewer.run_js("window.mayaViewer && window.mayaViewer.resetViewPrefs()")
 
     def show_profiler(self):
         """［ウインドウ］→［評価のプロファイラ］: ビューアの上に重ねるパネルを開く（profilerPanel.js）"""
@@ -1829,7 +1855,17 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self._sel_job = None
 
     # ------------------------------------------------------------------
+    def _restore_geometry(self):
+        """前回閉じたときの大きさ・位置（最大化も）。画面の外になるときは Qt が画面の中に収める"""
+        try:
+            geo = _settings().value("window/geometry/" + self.host)
+            if geo:
+                self.restoreGeometry(geo)
+        except Exception:  # noqa: BLE001  読めない値なら既定の大きさのまま
+            pass
+
     def closeEvent(self, event):
+        _settings_set("window/geometry/" + self.host, self.saveGeometry())
         self._remove_maya_selection_job()
         if self._worker is not None:
             self._worker.cancel()

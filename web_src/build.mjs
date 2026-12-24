@@ -21,7 +21,8 @@ const worker = await build({
   logLevel: 'warning',
 });
 await build({
-  define: { __RIG_WORKER_SOURCE__: JSON.stringify(worker.outputFiles[0].text), __APP_VERSION__: JSON.stringify(APP_VERSION) },
+  define: { __RIG_WORKER_SOURCE__: JSON.stringify(worker.outputFiles[0].text), __APP_VERSION__: JSON.stringify(APP_VERSION),
+    __HELP_SECTIONS__: JSON.stringify(JSON.parse(readFileSync('../ma_viewer/web/help.json', 'utf8'))) },
   entryPoints: ['src/main.js'],
   bundle: true,
   format: 'iife',

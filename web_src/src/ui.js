@@ -3,6 +3,7 @@
 import { CONTROL_ROLES, ROLE_LABELS } from './controlRoles.js';
 import { groupWarnings } from './warnGroups.js';
 import { ROLE_COLORS } from './controlOverlay.js';
+import { getPref, removePref, setPref } from './prefs.js';
 
 const $ = (id) => document.getElementById(id);
 // コントローラーの種別のアイコン（ビューポートの目印と同じ形）
@@ -43,6 +44,16 @@ export function referenceOf(data, name) {
 const ERROR_HIDE_MS = 8000;
 const ERROR_GRACE_MS = 400;
 const fileName = (p) => String(p || '').split(/[\\/]/).pop();
+/**
+ * 階層の絞り込み: 名前の一部（大文字・小文字は区別しない）。* か ? があれば、Maya と同じくワイルドカードとして名前の全体と比べる
+ * （名前空間は付けても付けなくてもよい）
+ */
+export function nameMatcher(filter) {
+  const f = String(filter).toLowerCase();
+  if (!/[*?]/.test(f)) return (label) => label.toLowerCase().includes(f);
+  const re = new RegExp('^' + f.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*+/g, '.*').replace(/\?/g, '.') + '$');
+  return (label) => { const t = label.toLowerCase(); return re.test(t) || re.test(t.slice(t.lastIndexOf(':') + 1)); };
+}
 /** これより行が多い階層は、見えている範囲の行だけを要素にする（仮想リスト） */
 export const TREE_VIRTUAL_ROWS = 2000;
 const TREE_ROW_HEIGHT = 22;          // 行の高さ（style.css の .row と同じ）
@@ -143,7 +154,7 @@ export class UI {
 
   /**
    * 右パネルの幅（左端のつまみ）。幅はタブ（プロパティ・テイク）ごとに覚え、タブを切り替えるとその幅にする
-   * （次に開いたときも同じ。ブラウザの保存領域に入れる）
+   * （次に開いたときも同じ。prefs.js）
    */
   bindRightResizer() {
     const handle = $('right-resizer');
@@ -156,15 +167,14 @@ export class UI {
     const current = () => $('right').getBoundingClientRect().width;
     const key = (tab) => `msv.rightW.${tab}`;
     const stored = (tab) => {
-      let v = null;
-      try { v = +localStorage.getItem(key(tab)); } catch (err) { v = null; }
+      const v = +getPref(key(tab));
       return v > 0 ? v : null;
     };
     const setWidth = (w, remember = true) => {
       const v = Math.round(Math.max(MIN, Math.min(maxWidth(), w)));
       app.style.setProperty('--right-user', v + 'px');
       handle.setAttribute('aria-valuenow', String(v));
-      if (remember) { try { localStorage.setItem(key(this.rightTab), String(v)); } catch (err) { /* 保存できなくてもよい */ } }
+      if (remember) setPref(key(this.rightTab), String(v));
       return v;
     };
     /** タブを切り替えたとき: そのタブの幅にする（覚えた幅か、既定の幅） */
@@ -195,7 +205,7 @@ export class UI {
     handle.addEventListener('pointerup', end);
     handle.addEventListener('pointercancel', end);
     handle.addEventListener('dblclick', () => {
-      try { localStorage.removeItem(key(this.rightTab)); } catch (err) { /* 保存できなくてもよい */ }
+      removePref(key(this.rightTab));
       setWidth(this.rightDefaults[this.rightTab] || 300, false);
     });
     handle.addEventListener('keydown', (e) => {
@@ -412,7 +422,7 @@ export class UI {
     // ビューポートの左下の案内は短くする（詳しい操作は［ヘルプ］→［操作方法］と README）
     $('vp-hint').textContent = ci >= 0
       ? `カメラ ${name} から表示中${edited ? '（視点を一時的に移動中）' : ''}　Shift+C: 自由視点`
-      : 'Alt+マウス: 視点の操作　クリック・ドラッグ: 選択';
+      : 'Alt+マウス: 視点の操作　クリック・ドラッグ: 選択　F1: 操作方法';
   }
 
   /** 解像度ゲート（ビューポート上のピクセル）。rect が null なら隠す。mask=false なら枠だけ */
@@ -941,10 +951,11 @@ export class UI {
     let hideDepth = Infinity;
     if (f) {
       // Maya のアウトライナーと同じく、名前の合う行とその親の行を出す（親は薄く）
+      const match = nameMatcher(f);
       const keep = [];
       for (let i = this.rows.length - 1, need = -1; i >= 0; i--) {      // need: 親を探している行の深さ（なければ -1）
         const row = this.rows[i];
-        const hit = row.label.toLowerCase().includes(f);
+        const hit = match(row.label);
         const parent = !hit && row.depth < need;
         keep[i] = hit || parent;
         if (hit || parent) need = row.depth;
@@ -962,7 +973,25 @@ export class UI {
       }
     }
     this.shownRows = this.rows.filter((r) => !r.hidden);
+    const none = !!f && this.rows.length > 0 && !this.shownRows.length;
+    $('tree-none').hidden = !none;
+    $('tree-none').textContent = none ? `「${f}」に合う名前はありません` : '';
     this.syncRows(this.rows);
+  }
+
+  /** 開いている行のノードのパスと、スクロールの位置（同じシーンを開き直したときに戻す） */
+  treeState() {
+    const nodes = this.app.data ? this.app.data.nodes : [];
+    const open = [];
+    for (const r of this.rows || []) if (r.mesh < 0 && r.hasChildren && !this.collapsed.has(r.key)) open.push(nodes[r.node].path);
+    return { open, scrollTop: $('tree').scrollTop };
+  }
+
+  restoreTreeState(state) {
+    const open = new Set(state.open);
+    this.app.data.nodes.forEach((n, i) => { if (open.has(n.path)) this.collapsed.delete('n' + i); });
+    this.applyTreeVisibility();
+    $('tree').scrollTop = state.scrollTop;
   }
 
   /**

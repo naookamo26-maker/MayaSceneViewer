@@ -2,7 +2,7 @@
 # PyInstaller の設定（1 ファイルの exe）。
 #   pyinstaller packaging/maya_ma_viewer.spec        （または python packaging/build_exe.py）
 #
-# ビューアの web 一式（index.html・style.css・viewer.bundle.js）は Python のコードではないため、
+# ビューアの web 一式（index.html・style.css・viewer.bundle.js・help.json）は Python のコードではないため、
 # datas で明示的に同梱する。実行時は一時展開フォルダ（sys._MEIPASS）の ma_viewer/web に置かれ、
 # ma_viewer/resources.py がそこを見つける。
 # 自作ノードの定義（ma_viewer/node_defs/*.json）も必ず同梱する（ma_viewer/node_defs に置かれ、node_defs.py が読む）。
@@ -27,7 +27,7 @@ a = Analysis(
     pathex=[ROOT],
     binaries=[],
     datas=[(os.path.join(WEB, f), os.path.join("ma_viewer", "web"))
-           for f in ("index.html", "style.css", "viewer.bundle.js")]
+           for f in ("index.html", "style.css", "viewer.bundle.js", "help.json")]
           + [(p, os.path.join("ma_viewer", "node_defs")) for p in sorted(glob.glob(os.path.join(NODE_DEFS, "*.json")))]
           + [(ICON, os.path.join("ma_viewer", "icon"))]       # ウィンドウのアイコン（resources.icon_path が読む）
           + [(os.path.join(ROOT, "ma_viewer", "attr_names.json"), "ma_viewer")]   # 型ごとの属性名（attr_names.py が読む）

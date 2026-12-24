@@ -75,7 +75,8 @@ jobs:
           status=0
           for t in tests/qt_*.py; do
             echo "::group::$t"
-            xvfb-run -a python "$t" || { echo "::error::$t が失敗しました"; status=1; }
+            # 画面の好みを次の起動でも使うので、テストごとに設定の保存先を分ける
+            XDG_CONFIG_HOME="$(mktemp -d)" xvfb-run -a python "$t" || { echo "::error::$t が失敗しました"; status=1; }
             echo "::endgroup::"
           done
           exit $status
