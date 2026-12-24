@@ -79,6 +79,9 @@ class Bridge(QtCore.QObject):
     loadEventSignal = Signal(str, str)
     exportTakesSignal = Signal(str, str)
     importTakesSignal = Signal()
+    apiReplySignal = Signal(int, str)       # 外部からの操作（api/dispatcher.py）の返事
+    apiEventSignal = Signal(str, str)       # 出来事（選択・フレームなど）
+    apiControlSignal = Signal(str)          # 利用者が［止める］［再開する］を押した
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -136,6 +139,19 @@ class Bridge(QtCore.QObject):
     def importTakes(self):
         """テイクの一覧の［読み込む］: ファイルを選んでテイクを足す（ウィンドウが聞く）"""
         self.importTakesSignal.emit()
+
+    @Slot(int, str)
+    def apiReply(self, number, text):
+        """外部からの操作（window.mayaViewer.api.call）の返事。runJavaScript は Promise の結果を待てないので、ここで受け取る"""
+        self.apiReplySignal.emit(number, text)
+
+    @Slot(str, str)
+    def apiEvent(self, kind, text):
+        self.apiEventSignal.emit(kind, text)
+
+    @Slot(str)
+    def apiControl(self, what):
+        self.apiControlSignal.emit(what)
 
     # JS から保存・読み戻しできる設定（キー → QSettings のキー）
     SAVED_SETTINGS = {"playbackCacheMB": "viewer/playbackCacheMB",
@@ -425,10 +441,10 @@ class ViewerWidget(QtWidgets.QWidget):
     def hide_loading(self):
         self._call("hideLoading")
 
-    def begin_load(self):
+    def begin_load(self, number: int = 0):
         """新しいシーンを読み込み始めた: ビューアは前のシーンの再生・再生キャッシュの作成を止め、
-        まだ組み立てていない前のシーンは捨てる"""
-        self._call("beginLoad")
+        まだ組み立てていない前のシーンは捨てる。number: 読み込みの番号（loadEvent の built・failed・animated で返る）"""
+        self._call("beginLoad", number)
 
     def show_error(self, text: str):
         self._call("showError", text)
@@ -673,6 +689,7 @@ def _settings_remove(keys) -> None:
 
 class ViewerWindow(QtWidgets.QMainWindow):
     """host: "standalone" または "maya" """
+    loadStateChanged = Signal(object)      # 読み込みの状態（load_state）が変わった
 
     def __init__(self, parent=None, host: str = "standalone"):
         super().__init__(parent)
@@ -686,6 +703,16 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self._sel_job = None
         self._last_viewer_path = None
         self._maya_selection = False       # Maya から読んだのが選択範囲だけか（読み直しで使う）
+        # 読み込みの状態。state: none（何も開いていない）・loading（読んでいる）・building（ビューアで組み立てている）・
+        # animation（形は出た。アニメーションを読んでいる）・ready・failed（kept: 前のシーンが残っているか）
+        self.load_state = {"id": 0, "state": "none", "name": "", "error": "", "kept": False}
+        self.scene_number = 0              # 表示しているシーンの番号（その読み込みの番号。何も開いていなければ 0）
+        self._load_seq = 0
+        self._pending_number = 0           # _pending_open の読み込みの番号
+        self._shown = None                 # 表示しているシーンの (current_path, current_scene, タイトル)。失敗したら戻す
+        self._reload_path = None           # 最後に開こうとしたファイル（読めなかったものを直して、F5 で読み直せるように）
+        self._anim_wait = False            # いまの読み込みで、アニメーションがまだ届いていない
+        self._api = None                   # 外部からの操作の受付（api/dispatcher.py。許可したときに作る）
 
         self.setWindowTitle(APP_NAME)
         self.setObjectName("MayaSceneViewerWindow")
@@ -704,6 +731,10 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self.viewer.fileDropped.connect(self.open_file)
         self.viewer.takesExportRequested.connect(self.export_takes_text)
         self.viewer.takesImportRequested.connect(self.import_takes_dialog)
+        self.api_label = QtWidgets.QLabel("外部からの操作: 許可中")
+        self.api_label.setToolTip("同じ PC の AI アプリ・プログラムが、このビューアを操作できます（［設定］→［外部からの操作を許可］）")
+        self.api_label.hide()
+        self.statusBar().addPermanentWidget(self.api_label)
         self._drag_pos = None
         self._take_thread = None
         self._take_worker = None
@@ -841,6 +872,11 @@ class ViewerWindow(QtWidgets.QMainWindow):
         ms.addSeparator()
         ms.addAction(self._act("表示の設定を既定に戻す", self.reset_view_settings,
                                tip="ワイヤー・ジョイントなど、次の起動でも使うために覚えた表示の設定を、最初の状態に戻す"))
+        ms.addSeparator()
+        self.a_api = QAction("外部からの操作を許可", self, checkable=True)
+        self.a_api.setStatusTip("同じ PC の AI アプリ（Claude など）やプログラムが、このビューアを操作できるようにする")
+        self.a_api.triggered.connect(self._toggle_api)
+        ms.addAction(self.a_api)
         ms.addSeparator()
         mc = ms.addMenu("変換結果のキャッシュ")
         mc.addAction(self.a_cache)
@@ -1047,8 +1083,12 @@ class ViewerWindow(QtWidgets.QMainWindow):
                 self._worker.cancel()                  # アニメーションの読み込みは中止する（シーンは消す）
             else:
                 self.statusBar().showMessage("読み込み中です。完了してから新規シーンにしてください。", 5000)
-                return
+                return False
         self.current_path = None
+        self._reload_path = None
+        self._shown = None
+        self._anim_wait = False
+        self.scene_number = 0
         self.current_scene = None
         self._anim_scene = None
         self.load_clock = None
@@ -1057,56 +1097,114 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.statusBar().showMessage("新規シーン", 4000)
         self.log("info", "新規シーン（表示していたシーンを閉じました）")
+        self._set_load_state("none", name="")
+        return True
+
+    # ---- 読み込みの状態（load_state）
+    def _new_load(self, name: str) -> int:
+        """読み込みを始める。戻り値: 読み込みの番号"""
+        self._load_seq += 1
+        self._anim_wait = False
+        self.load_state = {"id": self._load_seq, "state": "", "name": name, "error": "", "kept": False}
+        self._set_load_state("loading")
+        return self._load_seq
+
+    def _set_load_state(self, state: str, **more):
+        if state == self.load_state["state"] and not more:
+            return
+        self.load_state = dict(self.load_state, state=state, **more)
+        self.loadStateChanged.emit(self.load_state)
+
+    def _load_failed(self, message: str, kept: bool = True):
+        """読み込めなかった。kept: ビューアに前のシーンが残っている（パス・タイトルを、そのシーンのものに戻す）"""
+        if self.load_state["state"] not in ("loading", "building"):
+            return
+        shown = self._shown if kept else None
+        self.current_path, self.current_scene, title = shown or (None, None, APP_NAME)
+        self.setWindowTitle(title)
+        if shown is None:
+            self.scene_number = 0
+            self._shown = None
+        self._anim_wait = False
+        self._set_load_state("failed", error=message, kept=shown is not None)
+
+    def _on_viewer_load(self, name: str, detail: str):
+        """ビューアでの読み込みの結果（built: 組み立てた・failed: 組み立てられなかった・animated: アニメーションの準備が終わった）。
+        描画を待たずに届くので、最小化していても来る（loadEvent の scene は最初の描画のあと）"""
+        d = json.loads(detail)
+        if d["id"] != self.load_state["id"]:
+            return                                           # 前の読み込み（あとから別のファイルを開いた）
+        if name == "failed":
+            self._load_failed(d["message"], d["kept"])
+        elif name == "built":
+            self.scene_number = d["id"]
+            self._shown = (self.current_path, self.current_scene, self.windowTitle())
+            self._set_load_state("animation" if self._anim_wait else "ready")
+        else:
+            self._animation_done("" if d["ok"] else "アニメーションを準備できませんでした")
+
+    def _animation_done(self, error: str = ""):
+        """アニメーションの読み込みが終わった（なかった・読めなかったときも）"""
+        self._anim_wait = False
+        if error:
+            self.load_state = dict(self.load_state, animation_error=error)
+        if self.load_state["state"] == "animation":
+            self._set_load_state("ready")
 
     def reload(self):
-        if self.current_path:
-            self.open_file(self.current_path)
+        if self._reload_path or self.current_path:
+            self.open_file(self._reload_path or self.current_path)
         elif self.host == "maya" and self.current_scene is not None:
             self.load_from_maya(self._maya_selection)
 
-    def open_file(self, path: str):
+    def open_file(self, path: str) -> int:
+        """ファイルを開く（読み込みは別スレッド。経過は load_state）。戻り値: 読み込みの番号（始めなければ 0）"""
         path = os.path.abspath(path)
         if not os.path.isfile(path):
             self._error("ファイルが見つかりません:\n%s" % path)
-            return
+            return 0
         if path.lower().endswith(TAKE_EXT):              # テイクだけのファイル: いまのシーンの一覧に足す
             self.load_take_files([path])
-            return
+            return 0
         self._take_queue.clear()                         # 新しいシーンを開く: 順番待ちのテイクは読まない（一覧も空になる）
         if path.lower().endswith(".mb"):
             self._error("Maya バイナリ (.mb) は読み込めません。Maya で .ma として保存し直してください。")
-            return
+            return 0
         if not path.lower().endswith((".ma",) + DATA_EXT):
             self._error(".ma・.msv・.json のどれかを指定してください。")
-            return
+            return 0
         if self._thread is not None:
             loading = self._pending_open or (self._worker.path if self._worker is not None else None)
             if loading and os.path.normcase(os.path.abspath(loading)) == os.path.normcase(path):
                 # 同じファイルを読み込み中（投げ入れ直した）: 最初から読み直さない
                 self.statusBar().showMessage("%s を読み込み中です" % os.path.basename(path), 5000)
-                return
+                return self.load_state["id"]
             if self._worker is None or self._worker.staged is not None:
                 self.statusBar().showMessage("読み込み中です。完了してから開き直してください。", 5000)
-                return
+                return 0
             # 読み込み中に別のファイルを開いた: いまの読み込みを中止して、終わりしだい新しいファイルを開く
             # （何度も投げ入れても、最後のものだけを読む。中止したシーンはビューアに送らない）
             self._pending_open = path
             self._worker.cancel()
-            self.viewer.begin_load()
+            self._pending_number = self._new_load(os.path.basename(path))
+            self.viewer.begin_load(self._pending_number)
             self.viewer.set_animation_status("")
             self.viewer.show_loading("%s を読み込み中" % os.path.basename(path))
             self.statusBar().showMessage("読み込みを中止して、%s を開きます" % os.path.basename(path), 5000)
             self.log("info", "読み込みを中止しました（%s を開きます）" % os.path.basename(path))
-            return
-        self.current_path = path
+            return self._pending_number
         name = os.path.basename(path)
+        number, self._pending_number = self._pending_number or self._new_load(name), 0
+        self.current_path = path
+        self._reload_path = path
         self.setWindowTitle("%s - %s" % (name, APP_NAME))
-        self.viewer.begin_load()                 # 前のシーンの再生・再生キャッシュの作成を止める
+        self.viewer.begin_load(number)           # 前のシーンの再生・再生キャッシュの作成を止める
         self.viewer.show_loading("%s を読み込み中" % name)
         self.statusBar().showMessage("読み込み中: %s" % path)
         self.log("info", "読み込み開始: %s" % path)
         self._start_worker(_LoadWorker(path, animation=self.a_anim.isChecked(), references=self.a_refs.isChecked(),
                                        cache=self.a_cache.isChecked()))
+        return number
 
     def _start_worker(self, worker: "_LoadWorker"):
         """読み込みスレッドを始める（ファイル・Maya で開いているシーンで共通）"""
@@ -1129,6 +1227,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
 
     @Slot(float, str, str, float)
     def _on_progress(self, frac, msg, sub_text, sub_frac):
+        self.load_state["progress"] = round(frac, 3)
         self.viewer.show_loading(msg, frac, sub_text, sub_frac)
         self.statusBar().showMessage("%s　%s" % (msg, sub_text) if sub_text else msg)
 
@@ -1137,6 +1236,8 @@ class ViewerWindow(QtWidgets.QMainWindow):
         if self._pending_open is not None:
             return                                 # 中止した読み込み（次のファイルを開く）: ビューアに送らない
         cached = payload is not None and payload.cached
+        self._anim_wait = bool(self._worker is not None and self._worker.animation
+                               and not self._worker.path.lower().endswith(DATA_EXT))
         clock = getattr(self, "load_clock", None)
         if clock is not None and not clock.finished:
             clock.mark("変換結果のキャッシュから読み込み" if cached else
@@ -1167,6 +1268,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
             if clock is not None:
                 clock.expect_animation = False
                 self._finish_load_clock()
+            self._animation_done()
             return
         if clock is not None and not clock.finished:
             clock.mark("アニメーションの解析と転送")
@@ -1190,6 +1292,8 @@ class ViewerWindow(QtWidgets.QMainWindow):
             self.log("error", detail)
         self.viewer.set_animation_status("アニメーションを読み込めませんでした: %s" % message)
         self.log("warn", "アニメーションを読み込めませんでした（シーンはそのまま表示します）: %s" % message)
+        if self._pending_open is None:
+            self._animation_done(message)
         clock = getattr(self, "load_clock", None)
         if clock is not None:
             clock.expect_animation = False
@@ -1198,6 +1302,9 @@ class ViewerWindow(QtWidgets.QMainWindow):
     @Slot(str, str)
     def _on_load_event(self, name, detail):
         """ビューアでの読み込みの段階の終わり（scene: 最初の描画・animation: アニメーションの準備・cache: 再生キャッシュ）"""
+        if name in ("built", "failed", "animated"):
+            self._on_viewer_load(name, detail)
+            return
         clock = getattr(self, "load_clock", None)
         if clock is None:
             return
@@ -1281,6 +1388,8 @@ class ViewerWindow(QtWidgets.QMainWindow):
         if detail:
             self.log("error", detail)
         self._error("読み込めませんでした。\n%s" % message)
+        if self._pending_open is None:
+            self._load_failed(message)
 
     def _on_thread_finished(self):
         if self._worker is not None:
@@ -1291,12 +1400,18 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self._thread = None
         if self._pending_open is not None:
             path, self._pending_open = self._pending_open, None
-            self.open_file(path)
+            if not self.open_file(path):
+                self._pending_number = 0
+                self._load_failed("%s を開けませんでした" % os.path.basename(path))
 
     def show_scene(self, scene: dict, note: str = "", payload: Optional[Payload] = None):
         """共通 JSON をビューアに表示する（Maya 抽出や外部ツールからも使える）。
         payload: 読み込みスレッドで文字列にしておいたもの（なければここで文字列にする）"""
+        if self.load_state["state"] != "loading":        # ファイルの読み込みを通らずに、直接渡された
+            self._new_load((scene.get("source") or {}).get("name") or "")
+            self.viewer.begin_load(self.load_state["id"])
         self.current_scene = scene
+        self._set_load_state("building")
         st = scene.get("stats", {})
         size = self.viewer.set_scene(scene, payload=payload)
         # お知らせ（解析した・定義で評価したなど）はログに出す。警告はログに 1 件ずつ流さず、件数だけ
@@ -1772,6 +1887,59 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self.viewer.run_js("window.mayaViewer && window.mayaViewer.takeDropIndex ? "
                            "window.mayaViewer.takeDropIndex(%f, %f) : -1" % pt, decide)
 
+    # ------------------------------------------------------------------ 外部からの操作（api/。docs/api.md）
+    @property
+    def api_enabled(self) -> bool:
+        return self._api is not None and self._api.server is not None
+
+    def set_api_enabled(self, on: bool, launch: str = "") -> bool:
+        """外部からの操作を受け付ける・やめる。launch: 起動したプログラムが渡した合図（--api-id）。戻り値: 受け付けているか"""
+        if on:
+            from .api.dispatcher import Dispatcher
+            if self._api is None:
+                self._api = Dispatcher(self)
+            try:
+                self._api.start(launch)
+            except OSError as exc:
+                self.log("error", "外部からの操作を受け付けられません: %s" % exc)
+            else:
+                self.log("info", "外部からの操作を許可しました（この PC の中だけ。127.0.0.1:%d）" % self._api.server.port)
+        elif self.api_enabled:
+            self._api.stop()
+            self.log("info", "外部からの操作の許可をやめました")
+        self.a_api.setChecked(self.api_enabled)
+        self.api_label.setVisible(self.api_enabled)
+        self.viewer.run_js("window.mayaViewer && window.mayaViewer.api.setEnabled(%s)" % json.dumps(self.api_enabled))
+        return self.api_enabled
+
+    API_NOTE = ("この PC で動いている AI アプリ（Claude Desktop・Claude Code など）やプログラムが、このビューアでシーンを開く・"
+                "視点や表示を変える・画像を撮る・値を読むことができるようになります。\n\n"
+                "AI アプリから使うと、ビューアの画像、ノードの名前、位置などの値が、その AI のサービスに送られます。"
+                "社外に出せないシーンでは、使ってよいか確かめてください。\n\n"
+                "この PC の外からは接続できません。AI が操作しているあいだは画面に表示が出て、いつでも止められます。"
+                "次の起動でも、この設定のままです。")
+
+    def _toggle_api(self, on: bool):
+        if on:
+            box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Icon.Question, "外部からの操作を許可", self.API_NOTE, parent=self)
+            allow = box.addButton("許可する", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("キャンセル", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            if box.clickedButton() is not allow:
+                self.a_api.setChecked(False)
+                return
+        _settings_set("apiEnabled", self.set_api_enabled(on))
+
+    def start_api_from_settings(self):
+        """前に［外部からの操作を許可］にしていたら、受け付けを始める"""
+        if _settings_bool("apiEnabled", False):
+            self.set_api_enabled(True)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QtCore.QEvent.Type.ActivationChange and self.isActiveWindow() and getattr(self, "_api", None):
+            self._api.touch()
+
     # ------------------------------------------------------------------ Maya 連携
     def load_from_maya(self, selection_only: bool = False):
         """Maya で開いているシーンを読む。Maya の API で集めるところだけを画面のスレッドで行い、
@@ -1785,9 +1953,9 @@ class ViewerWindow(QtWidgets.QMainWindow):
             self.viewer.show_loading(msg, frac)
             QtWidgets.QApplication.processEvents()
 
-        self.current_path = None
+        number = self._new_load("Maya シーン")
         self._maya_selection = selection_only
-        self.viewer.begin_load()                 # 前のシーンの再生・再生キャッシュの作成を止める
+        self.viewer.begin_load(number)           # 前のシーンの再生・再生キャッシュの作成を止める
         QtWidgets.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             progress(0.0, "Maya からシーンを取得中")
@@ -1795,10 +1963,13 @@ class ViewerWindow(QtWidgets.QMainWindow):
         except Exception as exc:  # noqa: BLE001
             self.log("error", traceback.format_exc())
             self._error("Maya からデータを取得できませんでした。\n%s" % exc)
+            self._load_failed(str(exc))
             return
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
+        self.current_path = self._reload_path = None
         name = os.path.basename(st.source_path) or "Maya シーン"
+        self.load_state["name"] = name
         self.setWindowTitle("%s - %s" % (name, APP_NAME))
         self.log("info", "Maya から読み込み開始: %s%s" % (name, "（選択範囲）" if selection_only else ""))
         for line in maya_scene.timing_lines(getattr(st, "timing", None)):
@@ -1889,6 +2060,8 @@ class ViewerWindow(QtWidgets.QMainWindow):
     def closeEvent(self, event):
         _settings_set("window/geometry/" + self.host, self.saveGeometry())
         self._remove_maya_selection_job()
+        if self._api is not None:
+            self._api.stop()
         if self._worker is not None:
             self._worker.cancel()
         if self._thread is not None:

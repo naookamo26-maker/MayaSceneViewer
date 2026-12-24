@@ -47,6 +47,7 @@ import { ProfilerPanel } from './profilerPanel.js';
 import { BATCHED_LAYER, MeshBatches, SkinBatches } from './meshBatches.js';
 import { intersectNearest, skinnedWorldPositions } from './skinPick.js';
 import { TransferBuffer } from './transfer.js';
+import { ViewerApi } from './api.js';
 
 // ビューアのバージョン（ma_viewer/version.py。ビルド時に build.mjs が埋め込む）
 // eslint-disable-next-line no-undef
@@ -170,6 +171,8 @@ class ViewerApp {
     this.seqFollow = false;         // ビューポートをシーケンス（ショットのカメラとフレーム）で表示するか
     this.seqPlaying = false;
     this.fpsMeter = null;           // 再生のフレームレートの計測（startFpsMeter）
+    this.captureSize = null;        // 画像を撮るあいだの描画の大きさ { width, height }（api.js。画面の大きさの代わりに使う）
+    this.api = new ViewerApi(this);  // 外部（AI アプリなど）からの操作
     this.ui = new UI(this);
     this.timeline = new Timeline(this);
     this.seqPanel = new SequencerPanel(this);
@@ -302,7 +305,7 @@ class ViewerApp {
   }
 
   resize() {
-    if (!this.renderer) return;
+    if (!this.renderer || this.captureSize) return;
     const vp = document.getElementById('viewport');
     const w = Math.max(1, vp.clientWidth), h = Math.max(1, vp.clientHeight);
     this.renderer.setSize(w, h, false);
@@ -601,14 +604,23 @@ class ViewerApp {
    * 新しいシーンを読み込み始める。前のシーンの再生・シーケンスの再生・再生キャッシュの作成を止める（読み込みの
    * 処理と CPU を取り合わないように。どのみち新しいシーンで捨てる）。戻り値は読み込みの番号（あとで古い読み込みか確かめる）
    */
-  beginLoad() {
+  beginLoad(number = 0) {
     this.loadSeq++;
+    this.loadNumber = number;                            // Qt 版の読み込みの番号（loadResult で返す）
     this.loadBusy = true;
     this.pause();
     this.pauseSequence();
     this.stopBake();
     return this.loadSeq;
   }
+
+  /**
+   * 読み込みの結果を Qt に知らせる（描画を待たない。最小化していても届く）。name: built（組み立てた）・failed（組み立てられ
+   * なかった。message・kept: 前のシーンが残っているか）・animated（アニメーションの準備が終わった。ok）
+   */
+  loadResult(name, data = {}) { this.loadEvent(name, JSON.stringify({ id: this.loadNumber || 0, ...data })); }
+
+  loadFailed(err) { this.loadResult('failed', { message: String(err && err.message || err), kept: !!this.built }); }
 
   /** 読み込みが失敗した・中止された（前のシーンが残る）: 止めていた再生キャッシュの作成を続ける */
   endLoad() {
@@ -941,7 +953,7 @@ class ViewerApp {
     const identity = sceneIdentity(data, { url: this.sourceUrl, fileName: this.pendingSceneKey && this.pendingSceneKey.replace(/^file:|\|[^|]*\|[^|]*$/g, '') });
     this.sceneFileKey = this.pendingSceneKey || null;  // ブラウザで開いたファイルの印（Qt 版は Python が見分ける）
     this.pendingSceneKey = null;
-    if (!this.renderer) return false;
+    if (!this.renderer) { this.loadFailed('WebGL を使えないため、シーンを表示できません'); return false; }
     const t0 = performance.now();
     this.pause();
     try {
@@ -1092,16 +1104,19 @@ class ViewerApp {
       if (reopen && !qvUsed) this.applyReopen(reopen);
       this.updateToolbarHints();
       if (data.savedView || qvUsed) mark('表示の状態');
+      this.loadResult('built');
       return true;
     } catch (err) {
       this.ui.hideLoading();
       this.ui.showError('シーンを表示できませんでした。\n' + (err && err.message || err));
       this.log('error', err && err.stack || err);
+      this.loadFailed(err);
       return false;
     }
   }
 
   clearScene() {
+    this.api.sceneCleared();
     this.reopenFrame = null;
     this.sceneIdentity = '';
     // 前のシーンのために自動でオンにした表示を戻す
@@ -1678,11 +1693,15 @@ class ViewerApp {
     this.takeBases.clear();
     this.prepared.clear();
     for (const e of this.takes) e.report = null;          // 土台が変わったので、当たり方を調べ直す
-    if (this.activeTake >= 0 && this.takes[this.activeTake]) return this.setTake(this.activeTake);
-    this.activeTake = -1;
-    const ok = this.applyAnimation(anim, { key: 'scene' });
-    this.applyReopenFrame();                              // 開き直したシーン（Qt 版はアニメーションが後から届く）
-    this.takePanel.render();
+    let ok;
+    if (this.activeTake >= 0 && this.takes[this.activeTake]) ok = this.setTake(this.activeTake);
+    else {
+      this.activeTake = -1;
+      ok = this.applyAnimation(anim, { key: 'scene' });
+      this.applyReopenFrame();                            // 開き直したシーン（Qt 版はアニメーションが後から届く）
+      this.takePanel.render();
+    }
+    this.loadResult('animated', { ok: !!ok });
     return ok;
   }
 
@@ -2128,6 +2147,7 @@ class ViewerApp {
       }
     }
     this.takePanel.render();
+    this.api.takeChanged();
     if (ok && wasPlaying) this.play();
     return ok;
   }
@@ -2548,6 +2568,7 @@ class ViewerApp {
     this.updatePlaybackPose();
     this.updateCacheView();
     this.scheduleBake();
+    if (frameChanged) this.api.frameChanged();
   }
 
   /**
@@ -2773,6 +2794,7 @@ class ViewerApp {
     const from = this.frame >= this.clip.start && this.frame <= this.clip.end ? Math.round(this.frame) : this.clip.start;
     this.endCameraEdit();
     this.playing = true;
+    this.api.playbackChanged();
     this.updateNavigation();
     this.updatePlayButton();
     const t0 = performance.now();
@@ -2790,6 +2812,7 @@ class ViewerApp {
   pause() {
     if (!this.playing) return;
     this.playing = false;
+    this.api.playbackChanged();
     cancelAnimationFrame(this.playHandle);
     this.updateNavigation();
     this.stopFpsMeter();
@@ -2849,6 +2872,7 @@ class ViewerApp {
     this.updateTimelineKeys();
     this.curveEditor.setNodes(sel);
     if (opts.notify) this.notifySelection();
+    this.api.selectionChanged();
     this.requestRender();
   }
 
@@ -2963,6 +2987,7 @@ class ViewerApp {
     if (this.settings.weightMode === 'selected') this.applyWeights();
     this.updateTimelineKeys();
     if (opts.notify && had) this.notifySelection();
+    if (had) this.api.selectionChanged();
     this.requestRender();
   }
 
@@ -3737,6 +3762,7 @@ class ViewerApp {
     this.seqFollow = true;
     this.endCameraEdit();
     this.seqPlaying = true;
+    this.api.playbackChanged();
     this.updateNavigation();
     this.updatePlayButton();
     const fps = (this.clip && this.clip.fps) || 24;
@@ -3758,6 +3784,7 @@ class ViewerApp {
   pauseSequence() {
     if (!this.seqPlaying) return;
     this.seqPlaying = false;
+    this.api.playbackChanged();
     cancelAnimationFrame(this.seqHandle);
     this.updateNavigation();
     this.updatePlayButton();
@@ -3809,13 +3836,14 @@ class ViewerApp {
     }
     cam.updateMatrixWorld(true);
     const vp = document.getElementById('viewport');
-    const W = Math.max(1, vp.clientWidth), H = Math.max(1, vp.clientHeight);
+    const cap = this.captureSize;
+    const W = Math.max(1, cap ? cap.width : vp.clientWidth), H = Math.max(1, cap ? cap.height : vp.clientHeight);
     const render = (this.data && this.data.render) || {};
     // 解像度ゲートは、左上のタイトルと下端のタイムライン（ビューポートに重ねて表示）を避けた範囲に収める
     const title = document.getElementById('vp-title'), tl = document.getElementById('timeline');
-    const inset = { top: title && title.textContent ? title.offsetTop + title.offsetHeight + 4 : 0,
+    const inset = cap ? null : { top: title && title.textContent ? title.offsetTop + title.offsetHeight + 4 : 0,
       bottom: tl && !tl.hidden ? tl.offsetHeight : 0 };
-    const fr = cameraFrustum(cameraParams(c, this.cameraProps.get(this.viewCamera)), W, H, render.deviceAspectRatio, 1.06, inset);
+    const fr = cameraFrustum(cameraParams(c, this.cameraProps.get(this.viewCamera)), W, H, render.deviceAspectRatio, cap ? 1 : 1.06, inset);
     if (fr.ortho) {
       Object.assign(cam, { left: fr.left, right: fr.right, top: fr.top, bottom: fr.bottom, near: fr.near, far: fr.far });
       cam.updateProjectionMatrix();
@@ -3826,6 +3854,7 @@ class ViewerApp {
       cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
       cam.fov = 2 * Math.atan((fr.top - fr.bottom) / 2 / fr.near) / D2R;   // 視点の操作（パンの量）に使う縦の画角
     }
+    if (cap) return;
     this.gateRect = fr.gate;
     this.ui.setGate(this.settings.cameraGate, fr.gate, W, H);
   }
@@ -3886,7 +3915,7 @@ class ViewerApp {
   /** ワールドの位置 p での、1 ピクセルのワールドでの長さ（画面上で一定の大きさのコントローラーに使う） */
   pixelSizeAt(p) {
     const cam = this.activeCamera();
-    const h = Math.max(this.canvas ? this.canvas.clientHeight : 1, 1);
+    const h = Math.max(this.captureSize ? this.captureSize.height : this.canvas ? this.canvas.clientHeight : 1, 1);
     if (cam.isOrthographicCamera) return (cam.top - cam.bottom) / cam.zoom / h;
     const depth = Math.max(_v2.subVectors(p, cam.position).dot(cam.getWorldDirection(_v)), cam.near);
     return (2 / cam.projectionMatrix.elements[5]) * depth / h;      // 透視投影: 視野の縦の広がり 2 / e[5]
@@ -3956,11 +3985,28 @@ class ViewerApp {
       return;
     }
     if (!this.selection.length) { this.frameAll(); return; }
+    // 大きさのないもの（ジョイント 1 つ・ロケーターなど）は、目印が見える程度の大きさにする
+    const { box, minRadius } = this.boundsOf(this.selection);
+    const size = box.getSize(_v).length() / 2;
+    const r = size > 1e-9 ? Math.max(size, this.sceneRadius * 0.005) : minRadius;
+    this.fit(box.getCenter(new Vector3()), r);
+  }
+
+  /**
+   * ノードの一覧（とその下）を包む箱と、大きさのないものを見るときの半径。一覧が空なら、見えているもの全体
+   * （何も見えていなければシーン全体）
+   */
+  boundsOf(list) {
+    const minRadius = Math.max(this.overlay.radius() * 12, this.sceneRadius * 0.05);
+    if (!list.length) {
+      const all = this.visibleBounds();
+      return { box: all.isEmpty() ? computeBounds(this.built, this.settings.skin, true) : all, minRadius };
+    }
     // Maya の「選択をフレーム」と同じく、選択ノード以下の形（メッシュ・カーブ）と、それ自身が形を持つノード
     // （ジョイント・ロケーター・カメラ）の位置を包む。形のない transform（グループ）の原点・ピボットは含めない。
     // 包むものが何もなければ（空のグループなど）、ノードの位置に合わせる
     const nodes = this.data.nodes;
-    const sub = new Set(this.selection);
+    const sub = new Set(list);
     nodes.forEach((n, i) => { if (sub.has(n.parent)) sub.add(i); });
     const box = new Box3();
     for (const e of this.built.meshes) {
@@ -3979,10 +4025,7 @@ class ViewerApp {
     if (box.isEmpty()) {
       for (const ni of sub) box.expandByPoint(_v2.setFromMatrixPosition(this.built.nodeObjects[ni].matrixWorld));
     }
-    // 大きさのないもの（ジョイント 1 つ・ロケーターなど）は、目印が見える程度の大きさにする
-    const size = box.getSize(_v).length() / 2;
-    const r = size > 1e-9 ? Math.max(size, this.sceneRadius * 0.005) : Math.max(this.overlay.radius() * 12, this.sceneRadius * 0.05);
-    this.fit(box.getCenter(new Vector3()), r);
+    return { box, minRadius };
   }
 
   fit(center, radius, resetDirection = false) {
@@ -4347,6 +4390,7 @@ function showTransferProgress() {
 
 /** 受け取りに失敗した（止まったままにせず、理由を出す） */
 function failTransfer(err) {
+  app.loadFailed(err);
   app.transfer = null;
   app.sceneLoading = false;
   app.endLoad();
@@ -4378,6 +4422,7 @@ window.mayaViewer = {
       app.endLoad();
       app.ui.hideLoading();
       app.ui.showError('データを読めませんでした。\n' + err.message);
+      app.loadFailed(err);
       return false;
     }
   },
@@ -4385,7 +4430,7 @@ window.mayaViewer = {
    * 新しいシーンを読み込み始めた（Qt が .ma などを読み始めたとき）。前のシーンの再生・再生キャッシュの作成を止め、
    * まだ組み立てていない前の読み込みのシーンは捨てる
    */
-  beginLoad() { app.beginLoad(); return app.loadSeq; },
+  beginLoad(number = 0) { app.beginLoad(number); return app.loadSeq; },
   /**
    * 大きなデータを分割して受け取る（Python の runJavaScript 用。viewer.py の set_scene）。大きな数値の配列は JSON から
    * 抜き出して先に届く（appendBlobChunk・endBlob。その場でバイト列に戻す）。そのあと JSON の骨組み（appendChunk）が届く。
@@ -4442,6 +4487,7 @@ window.mayaViewer = {
       return app.setAnimation(anim);
     } catch (err) {
       app.timeline.setStatus('アニメーションを読めませんでした: ' + err.message);
+      app.loadResult('animated', { ok: false });
       return false;
     }
   },
@@ -4531,6 +4577,12 @@ window.mayaViewer = {
   getHistory() {
     const h = app.history;
     return { canUndo: h.canUndo, canRedo: h.canRedo, undo: h.undoStack.map((e) => e.label), redo: h.redoStack.map((e) => e.label) };
+  },
+  /** 外部からの操作（ma_viewer/api/dispatcher.py が呼ぶ。api.js） */
+  api: {
+    call(id, method, params, client) { return app.api.call(id, method, params, client); },
+    note(client, method) { return app.api.note(client, method); },
+    setEnabled(on) { return app.api.setEnabled(on); },
   },
   /** 開発者ツールでの調査用（window.mayaViewer.debug.app） */
   debug: {

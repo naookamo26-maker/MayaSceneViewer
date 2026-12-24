@@ -887,3 +887,17 @@ body.sequencer-collapsed #sequencer .seq-body { display: none; }
 .prof-check .warn { color: #f0c36b; font-weight: 600; }
 .prof-check .ok { color: #7fd29a; font-weight: 600; }
 #prof-check { height: 24px; padding: 0 10px; }
+
+/* ---- 外部からの操作（AI が操作中）。apiPanel.js ---- */
+#api-panel {
+  position: absolute; left: 50%; top: 10px; transform: translateX(-50%); z-index: 6;
+  display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px);
+  padding: 5px 8px 5px 12px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--chrome); color: var(--text); font-size: 12px; white-space: nowrap;
+}
+#api-panel[hidden], #api-panel [hidden] { display: none; }
+#api-panel .api-text { overflow: hidden; text-overflow: ellipsis; }
+#api-panel .api-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--text-dim); }
+#api-panel[data-state="busy"] .api-dot { background: var(--joint); }
+#api-panel[data-state="stopped"] .api-dot { background: #e5675b; }
+#api-panel .btn { flex: none; }

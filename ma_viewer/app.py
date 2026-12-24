@@ -21,6 +21,8 @@ def main(argv=None) -> int:
     ap.add_argument("--selftest", action="store_true", help="読み込んで結果を出力し、終了する")
     ap.add_argument("--selftest-out", default=None)
     ap.add_argument("--selftest-timeout", type=float, default=60.0)
+    ap.add_argument("--api", action="store_true", help="外部からの操作を受け付ける（docs/api.md）")
+    ap.add_argument("--api-id", default="", help="起動したプログラムが、このビューアを見分けるための合図（接続ファイルに入る）")
     args, _unknown = ap.parse_known_args(argv)
 
     # GPU のブロックリストで WebGL が無効になる環境への対策（利用者が指定していればそちらを優先）
@@ -53,6 +55,10 @@ def main(argv=None) -> int:
         return 1
 
     win.show()
+    if args.api or args.api_id:
+        win.set_api_enabled(True, args.api_id)
+    elif not args.selftest:
+        win.start_api_from_settings()
     if args.file:
         win.open_file(args.file)
     if args.selftest:
