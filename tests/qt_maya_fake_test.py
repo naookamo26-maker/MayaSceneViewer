@@ -125,6 +125,20 @@ def step_take():
 
 
 def step7():
+    # mv.api(): 接続の許可なしで、同じプロセスのスクリプトから操作する
+    from ma_viewer import maya_launcher as mv
+    from ma_viewer.api.methods import ApiError
+    mv._WINDOW = win
+    v = mv.api()
+    r = v.scene.open_maya()
+    check(r["state"] == "ready" and r["animation"] and not win.api_enabled, "Maya のスクリプトから、開いているシーンを読み込む（終わるまで待つ）")
+    r = v.takes.create(edits=[{"op": "offset", "node": "elbow", "attrs": ["r"], "value": 5}])
+    check(r["index"] == 0 and v.state.set(takes={"active": 0})["state"]["takes"]["active"] == 0, "案を作って切り替える: %s" % r["changed"][:1])
+    try:
+        v.nodes.get(nodes=["nai"])
+        check(False, "ないノード")
+    except ApiError as exc:
+        check(exc.kind == "node_not_found" and "candidates" in exc.data, "誤りは ApiError になる: %s" % exc)
     win.close()
     check(calls["killed"] == [1], "閉じたときに scriptJob を削除: %s" % calls["killed"])
     app.quit()

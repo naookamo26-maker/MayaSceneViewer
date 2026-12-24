@@ -58,7 +58,8 @@ claude mcp add --transport stdio maya-scene-viewer -- node C:/tools/maya_ma_view
 | `mark` | 画面に点・線・軌跡・文字・頂点の色を付け、クリックでその場所へ移る一覧を出す |
 | `look` | 好きな向き・フレーム・表示の設定の画像を見る（いくつか並べられる）。利用者の画面は変わらない |
 | `set_state` | 利用者の画面を変える（フレーム・視点・表示・選択・ポーズなど） |
-| `export_file` | 書き出し用のフォルダに保存する（同じ名前があれば番号を付ける。上書きしない） |
+| `make_take` | 動きを直した案を、新しいテイクとして作る（足を止める・同じ値にする・なめらかにする・値を足すなど） |
+| `export_file` | 画像・シーン（.msv）・テイク（.msva）を、書き出し用のフォルダに保存する（同じ名前があれば番号を付ける。上書きしない） |
 
 頼み方の例:
 
@@ -66,9 +67,11 @@ claude mcp add --transport stdio maya-scene-viewer -- node C:/tools/maya_ma_view
 - 「右手首を動かしているのは何？　たどって教えて」
 - 「左足が滑っているフレームを探して、印を付けて」
 - 「ウェイトが左右で違う頂点を見せて」
+- 「左足の滑りを止めた案を作って、元と並べて見せて」
+- 「上半身の動きを少しなめらかにした案と、大きくした案を作って」
 - 「1・12・24 フレームのポーズを並べた画像を書き出して」
 
-元のシーンファイル（.ma・.msv）は書き換えません。プログラムを送り込んで実行させる操作はありません。
+直した結果は、いつも新しいテイクになります。テイクの一覧で元と切り替えて見比べ、よければ .msva や .msv に書き出します。元のシーンファイル（.ma・.msv）と元のテイクは書き換えません。プログラムを送り込んで実行させる操作はありません。
 
 ## Python から使う
 
@@ -94,6 +97,8 @@ print(v.nodes.get(nodes=["L_wrist_jnt"], frame=12)["nodes"][0]["world"]["positio
 | `invalid_params` | 引数の間違い（`param` に項目、`allowed` に使える値） |
 | `node_not_found`・`node_ambiguous` | ノードがない・1 つに決まらない（`candidates` に候補） |
 | `no_scene`・`loading`・`no_animation`・`no_skin` | シーンを開いていない・読み込み中・アニメーションがない・スキンがない |
+| `not_keyable` | リグの接続・IK・コンストレイントで動いているので、キーを打っても動かない（動かしている元のコントローラーを直す） |
+| `not_maya` | Maya の中で開いたビューアだけの操作 |
 | `load_failed`・`superseded` | 読み込めなかった・待っている間に別のファイルを開いた |
 | `file_not_found`・`file_exists`・`file_error` | ファイルがない・同じ名前がある（`overwrite=True` で上書き）・書けない |
 | `scene_changed` | `expect_scene` の番号と違うシーンになっている |
@@ -155,6 +160,50 @@ v.marks.set(title="足滑り", items=[{"type": "path", "at": "L_ankle_jnt", "lab
 
 どの印にも `label`・`note`・`color`（`#rrggbb`）・`frame`（一覧をクリックしたときに移るフレーム）を付けられます。印は `image.capture` の画像にも写り、ファイルには保存しません。
 
+### 直した案をテイクとして作る
+
+```python
+r = v.takes.create(name="左足を止める", edits=[
+    {"op": "pin", "node": "L_foot_ctrl", "of": "L_ankle_jnt", "range": [17, 32], "axis": "xz"},      # 足首が止まるように、コントローラーを動かす
+    {"op": "smooth", "node": "body_ctrl", "attrs": ["r"], "width": 4}])
+print(r["pinned"][0]["drift_before"], r["pinned"][0]["drift_after"])          # 範囲の中の、いちばん大きなずれ（直す前と後）
+v.rig.sample(measures=[{"type": "speed", "of": "L_ankle_jnt", "axis": "xz"}], take=r["index"])       # 画面を変えずに、案を測る
+v.state.set(takes={"active": r["index"]})                                    # 切り替えて見る（-1 で元に戻る）
+v.takes.export(path=r"C:/work/fix.msva", takes=[r["index"]])
+```
+
+`edits` は上から順に行います。`base` で、元にするテイクを選べます（`-1` はシーンのアニメーション。省略するといまのテイク）。1 つでも誤りがあれば、何も作りません。
+
+| 直し方（`op`） | 引数 | すること |
+|---|---|---|
+| `pin` | `node`・`range`・`axis`・`at`・`of`・`blend` | 範囲のあいだ、画面での位置を固定する。移動のキーを 1 フレームごとに打つ。`of` があれば、`node` を動かしてその場所を止める |
+| `hold` | `node`・`attrs`・`range`・`value`・`blend` | 範囲のあいだ、同じ値にする（`value` を省くと、範囲の始めの値） |
+| `offset` | `node`・`attrs`・`value`・`range`・`blend` | 値を足す |
+| `scale` | `node`・`attrs`・`value`・`pivot`・`range`・`blend` | `pivot`（省略すると平均）を中心に、倍率を掛ける |
+| `smooth` | `node`・`attrs`・`range`・`width`・`strength` | 前後 `width` フレームでならして、細かい揺れを取る（両端の値は変えない） |
+| `shift` | `node`・`attrs`・`range`・`frames` | キーをずらす |
+| `set` | `node`・`attr`・`keys` か `value`・`range`・`tangent` | キーを置く。`range` があれば、範囲の中の前のキーを消してから置く |
+| `delete` | `node`・`attrs`・`range` | 範囲のキーを消す |
+
+- `node` の代わりに `nodes` で、いくつかのノードを同じように直せます（`set`・`pin` は 1 つだけ）。`attrs` を省くと、キーのある属性すべてです（`offset` では省けません）。
+- `blend` は、範囲の前後で元の動きになめらかにつなぐフレームの数です。`pin`・`hold` では 3（直すずれが大きいときに短いと、つなぎ目が急な動きになります。`speed` を測って長くしてください）、`offset`・`scale` では 0（範囲の中のキーだけを動かす）が既定です。
+- アニメーションレイヤーなどを通して動いている移動・回転・スケールは、1 フレームごとのキーに直してから変えます（返事の `notes` に出ます）。
+- 1 つのテイクで直せるのは、名前空間 1 つ（キャラクター 1 体）のノードです。ポーズ確認で動かした分は、テイクに入りません。
+
+### Maya のスクリプトから使う
+
+Maya の中で開いたビューアは、`mv.api()` で同じように操作できます。通信をしないので、［外部からの操作を許可］はオフのままで使えます。
+
+```python
+import ma_viewer.maya_launcher as mv
+mv.show(None)
+v = mv.api()
+v.scene.open_maya()                                  # Maya で開いているシーンを読み込む（終わるまで待つ）
+v.image.capture(path=r"C:/work/front.png", state={"camera": {"mode": "fit", "direction": "front"}})
+```
+
+失敗すると `ma_viewer.api.methods.ApiError` になります（`kind`・`message`・`data`）。Maya のメインスレッドで使ってください。
+
 ### 出来事を待つ
 
 ```python
@@ -193,6 +242,29 @@ while True:
 | `path`（必須） | 文字列 | ファイルのパス |
 | `wait` | 文字列 | どこまで待つか: animation（既定。アニメーションまで）・scene（形まで）・none（待たない） |
 | `timeout` | 数 | 待つ秒数の上限（既定 600） |
+
+### `scene.open_maya`
+
+Maya で開いているシーンを読み込む（Maya の中のビューアだけ）。［止める］のあいだは使えません。
+
+| 引数 | 型 | 説明 |
+|---|---|---|
+| `selection` | true・false | Maya で選択しているノード以下だけ（既定 false） |
+| `wait` | 文字列 | どこまで待つか: animation（既定。アニメーションまで）・scene（形まで）・none（待たない） |
+| `timeout` | 数 | 待つ秒数の上限（既定 600） |
+
+### `scene.export`
+
+いまのシーンをパッケージ（.msv）に書き出す（テイクの一覧も入る）。［止める］のあいだは使えません。
+
+| 引数 | 型 | 説明 |
+|---|---|---|
+| `path`（必須） | 文字列 | 書き出し先（.msv） |
+| `textures` | 文字列 | テクスチャ: albedo・all・none（省略時は、ビューアの書き出しの設定） |
+| `max_size` | 整数 | テクスチャの長い辺の上限（省略時は、ビューアの書き出しの設定） |
+| `quality` | 整数 | テクスチャの品質 1〜100（省略時は、ビューアの書き出しの設定） |
+| `view` | true・false | いまの表示の状態も入れる（省略時は、ビューアの書き出しの設定） |
+| `overwrite` | true・false | 同じ名前のファイルを上書きしてよいか（既定 false） |
 
 ### `scene.close`
 
@@ -253,6 +325,7 @@ while True:
 | `min_frames` | 整数 | 区間として数える、続いたフレームの数（既定 1） |
 | `gap` | 整数 | この数までの途切れはつなげて 1 つの区間にする（既定 0） |
 | `values` | true・false | フレームごとの値も返す（既定 true。false なら、まとめと区間だけ） |
+| `take` | 整数 | このテイクで調べる（番号。-1 はシーンのアニメーション。省略時はいまのテイク。画面は変えない） |
 
 ### `anim.keys`
 
@@ -263,6 +336,7 @@ while True:
 | `nodes`（必須） | 配列・文字列 | ノード（パスか、1 つに決まる名前）の一覧（最大 100） |
 | `attrs` | 配列 | 属性（tx・ry など。t・r・s なら 3 成分） |
 | `range` | 配列 | この範囲のキーだけ [開始, 終了] |
+| `take` | 整数 | このテイクで調べる（番号。-1 はシーンのアニメーション。省略時はいまのテイク。画面は変えない） |
 
 ### `skin.weights`
 
@@ -348,6 +422,58 @@ while True:
 |---|---|---|
 | `after` | 整数 | この番号より後の出来事（省略時はいまから） |
 | `timeout` | 数 | 待つ秒数の上限（既定 30、最大 300） |
+
+### `takes.list`
+
+テイクの一覧（番号・名前・範囲・当てる先）。
+
+### `takes.add`
+
+ファイルのテイクを一覧に足す（.msva。.ma・.msv・.json なら、そのアニメーションを取り出す）。［止める］のあいだは使えません。
+
+| 引数 | 型 | 説明 |
+|---|---|---|
+| `path`（必須） | 文字列 | ファイルのパス |
+| `timeout` | 数 | 待つ秒数の上限（既定 600） |
+
+### `takes.create`
+
+キーを直した案を、新しいテイクとして作る。元のシーンとテイクは変えない。誤りがあれば何も作らない。［止める］のあいだは使えません。
+
+| 引数 | 型 | 説明 |
+|---|---|---|
+| `edits`（必須） | 配列 | 直し方 [{op, node, …}] を順に行う。op は set・offset・scale・hold・smooth・shift・delete・pin |
+| `base` | 整数 | 元にするテイクの番号（-1 はシーンのアニメーション。省略時はいまのテイク） |
+| `name` | 文字列 | テイクの名前（省略時は「元の名前 案」） |
+| `range` | 配列 | 再生範囲 [開始, 終了]（省略時は元と同じ） |
+| `show` | true・false | 作ったテイクに切り替えて見せる（既定 false） |
+| `replace` | 整数 | takes.create で前に作ったテイク（番号）を、新しい案に置き換える |
+
+### `takes.remove`
+
+テイクを一覧から消す（ファイルは消さない）。［止める］のあいだは使えません。
+
+| 引数 | 型 | 説明 |
+|---|---|---|
+| `takes`（必須） | 配列・整数 | テイクの番号 |
+
+### `takes.export`
+
+テイクを .msva に書き出す。［止める］のあいだは使えません。
+
+| 引数 | 型 | 説明 |
+|---|---|---|
+| `path`（必須） | 文字列 | 書き出し先（.msva） |
+| `takes` | 配列・整数 | テイクの番号（-1 はシーンのアニメーション。省略時は一覧のすべて） |
+| `overwrite` | true・false | 同じ名前のファイルを上書きしてよいか（既定 false） |
+
+### `history.undo`
+
+元に戻す（利用者の Ctrl+Z と同じ。ポーズ確認など）。［止める］のあいだは使えません。
+
+### `history.redo`
+
+やり直す。［止める］のあいだは使えません。
 
 ### `session.restore`
 

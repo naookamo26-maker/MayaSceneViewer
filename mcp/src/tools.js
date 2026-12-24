@@ -15,7 +15,8 @@ export const INSTRUCTIONS = `Maya Scene Viewer（Maya のシーンを Maya な�
 - 向きは Y が上。front はキャラクターが +Z を向いているときの正面、left・right はキャラクターから見た左右です。長さの単位はシーンの単位（ふつう cm）、回転は度です。
 - 位置や値は、画像の見た目で推測せず inspect_node で確かめます。動き（足滑り・めり込み・急な動き・距離の変化など）は measure で測り、怪しいフレームを look で確かめます。
 - 問題の場所を見つけたら、mark で画面に印を付けると、利用者がクリックでその場所へ移れます。
-- 元のシーンファイルは書き換えません。ポーズの変更はビューアの表示だけです。`;
+- 動きを直してほしいと言われたら、make_take で直した案を新しいテイクとして作ります。先に measure と inspect_node（keys・trace）で、動かしているコントローラーとキーを確かめ、作ったあとは measure の take と look の take で、直ったこととほかが崩れていないことを確かめてから伝えます。
+- 元のシーンファイルと元のテイクは書き換えません。ポーズの変更はビューアの表示だけです。`;
 
 // ---------------------------------------------------------------- 引数の形
 const nodeName = z.string().describe('ノードのパスか、1 つに決まる名前');
@@ -79,6 +80,27 @@ const markItem = z.object({
   mesh: nodeName.optional(), vertices: z.array(z.number().int().min(0)).max(20000).optional(),
   values: z.array(z.number()).optional().describe('vertices と同じ数の 0〜1（青 → 黄 → 赤）'),
 });
+const takeNumber = z.number().int().min(-1);
+const edit = z.object({
+  op: z.enum(['pin', 'hold', 'offset', 'scale', 'smooth', 'shift', 'set', 'delete'])
+    .describe('pin: 範囲のあいだノードの画面での位置を固定する（足滑り。移動のキーを 1 フレームごとに打つ） / hold: 範囲のあいだ値を同じにする / offset: 値を足す / scale: pivot（省略時は平均）を中心に倍率を掛ける（動きを大きく・小さく） / smooth: 細かい揺れを取る / shift: キーを frames だけずらす / set: キーを置く / delete: 範囲のキーを消す'),
+  node: nodeName.optional(),
+  nodes: z.array(nodeName).max(100).optional().describe('同じ直し方をするノード（node の代わり。set・pin は node だけ）'),
+  attrs: z.array(z.string()).optional().describe('tx・ry など（t・r・s は 3 成分）。省略するとキーのあるものすべて。offset では必須。set・pin では使わない'),
+  attr: z.string().optional().describe('set の属性'),
+  range: z.array(z.number()).length(2).optional().describe('[開始, 終了] フレーム。pin・hold・delete では必須。省略すると全体'),
+  blend: z.number().min(0).max(1000).optional().describe('範囲の前後で、元の動きになめらかにつなぐフレームの数（pin・hold の既定は 3。ずれが大きいのに短いと、つなぎ目が急な動きになるので、measure の speed で確かめて長くする。offset・scale は、省略すると範囲の中のキーだけを動かす）'),
+  value: z.number().optional().describe('offset の足す値・scale の倍率・hold と set の値'),
+  pivot: z.number().optional(),
+  keys: z.array(z.array(z.number()).length(2)).max(5000).optional().describe('set で置くキー [[フレーム, 値], …]。range も付けると、範囲の中の前のキーを消してから置く'),
+  tangent: z.enum(['auto', 'linear', 'flat', 'step', 'spline']).optional().describe('set の接線'),
+  width: z.number().positive().optional().describe('smooth でならす幅（前後のフレーム。既定 3）'),
+  strength: z.number().min(0).max(1).optional().describe('smooth の強さ（既定 1）'),
+  frames: z.number().optional().describe('shift でずらすフレーム'),
+  axis: z.enum(['x', 'y', 'z', 'xy', 'xz', 'yz', 'xyz']).optional().describe('pin で固定する軸（高さを残すなら xz）'),
+  at: z.number().optional().describe('pin で、このフレームの位置に固定する（既定は範囲の始め）'),
+  of: place.optional().describe('pin で、node ではなくこの場所を止める（例: node は足の IK コントローラー、of は足首のジョイント）'),
+});
 const view = z.object({ label: z.string().optional().describe('画像に書く見出し'), ...viewFields });
 const lookFields = {
   ...viewFields,
@@ -135,6 +157,7 @@ const HINTS = {
   no_scene: 'open_scene でファイルを開くか、利用者にシーンを開いてもらってください。',
   loading: '読み込みが終わるまで待って、viewer_status で確かめてください。',
   stopped: '操作をやめて、何をしようとしていたかを利用者に伝えてください。続けてよいかは利用者が決めます。',
+  not_keyable: 'inspect_node の trace: up で、キーのあるコントローラーを探してください。',
   busy: '少し待ってから、もう一度試してください。',
 };
 
@@ -202,12 +225,17 @@ export function registerTools(server, link, env = process.env) {
     return reply(out);
   });
 
-  tool('open_scene', 'シーンを開く', 'シーンファイル（.ma・.msv・共通 JSON）をビューアで開く。ビューアが動いていなければ起動する。利用者が見ているシーンは閉じるので、別のシーンを開いているときは、開いてよいか分かっているときだけ使う。', {
-    path: z.string().describe('ファイルの絶対パス'),
+  tool('open_scene', 'シーンを開く', 'シーンファイル（.ma・.msv・共通 JSON）をビューアで開く。ビューアが動いていなければ起動する。利用者が見ているシーンは閉じるので、別のシーンを開いているときは、開いてよいか分かっているときだけ使う。as_take なら、シーンはそのままで、ファイルのアニメーションをテイクの一覧に足す。', {
+    path: z.string().optional().describe('ファイルの絶対パス（from_maya のときは要らない）'),
+    as_take: z.boolean().optional().describe('いまのシーンのテイクとして足す（.msva も読める）'),
+    from_maya: z.boolean().optional().describe('ビューアが Maya の中にあるとき、Maya で開いているシーンを読み込む'),
   }, CHANGE, async (a) => {
+    if (!a.from_maya && !a.path) throw new ViewerError('path（ファイルの絶対パス）を指定してください。', { kind: 'invalid_params' });
     if (!(await link.find())) await link.launch();
+    const wait = (OPEN_WAIT + 20) * 1000;
     try {
-      const { data: _d, ...info } = await link.call('scene.open', { path: a.path, timeout: OPEN_WAIT }, (OPEN_WAIT + 20) * 1000);
+      if (a.as_take) return reply(await link.call('takes.add', { path: a.path, timeout: OPEN_WAIT }, wait));
+      const { data: _d, ...info } = await (a.from_maya ? link.call('scene.open_maya', { timeout: OPEN_WAIT }, wait) : link.call('scene.open', { path: a.path, timeout: OPEN_WAIT }, wait));
       return reply(info);
     } catch (err) {
       if (err.kind !== 'timeout') throw err;
@@ -231,6 +259,7 @@ export function registerTools(server, link, env = process.env) {
     keys: z.boolean().optional().describe('キーの一覧（フレーム・値・接線）も返す'),
     key_attrs: z.array(z.string()).optional().describe('keys で返す属性（tx・r など）'),
     key_range: z.array(z.number()).length(2).optional().describe('keys で返すフレームの範囲 [開始, 終了]'),
+    key_take: takeNumber.optional().describe('keys を、このテイクで調べる（-1 はシーンのアニメーション。省略時はいまのテイク）'),
     weights: z.object({
       vertices: z.array(z.number().int().min(0)).max(200).optional().describe('この頂点のウェイト'),
       joint: nodeName.optional().describe('このジョイントのウェイトが付いた頂点'),
@@ -242,7 +271,7 @@ export function registerTools(server, link, env = process.env) {
     trace_depth: z.number().int().min(1).max(20).optional().describe('たどる段数（既定 4）'),
   }, READ, async (a) => {
     const out = await link.call('nodes.get', { nodes: a.nodes, frame: a.frame });
-    if (a.keys) out.keys = await link.call('anim.keys', { nodes: a.nodes, attrs: a.key_attrs, range: a.key_range });
+    if (a.keys) out.keys = await link.call('anim.keys', { nodes: a.nodes, attrs: a.key_attrs, range: a.key_range, take: a.key_take });
     if (a.weights) {
       out.weights = [];
       for (const n of a.nodes) out.weights.push(await link.call('skin.weights', { mesh: n, ...a.weights }));
@@ -260,6 +289,7 @@ export function registerTools(server, link, env = process.env) {
     where: z.array(z.object({ measure: z.string().describe('measures の id'), above: z.number().optional(), below: z.number().optional() })).optional().describe('すべてに合うフレームを探す'),
     min_frames: z.number().int().min(1).optional().describe('続いたフレームがこれより短い区間は除く'),
     gap: z.number().int().min(0).optional().describe('この数までの途切れはつなげる'),
+    take: takeNumber.optional().describe('このテイクで測る（-1 はシーンのアニメーション。省略時はいまのテイク）。直した案と元を比べるときに使う'),
     values: z.boolean().optional().describe('長くてもフレームごとの値を返す（300 フレームまで）'),
   }, READ, async (a) => {
     const out = await link.call('rig.sample', a, 600000);
@@ -277,6 +307,15 @@ export function registerTools(server, link, env = process.env) {
     add: z.boolean().optional().describe('前の印を残して足す'),
     clear: z.boolean().optional().describe('true なら印をすべて消す（ほかの項目は使わない）'),
   }, CHANGE, async ({ clear, ...a }) => reply(await (clear ? link.call('marks.clear', {}) : link.call('marks.set', { ...a, items: a.items || [] }))));
+
+  tool('make_take', '動きを直した案を作る', 'キーを直した案を、新しいテイクとして作る。元のシーンと元のテイクは変えないので、利用者はテイクの一覧で切り替えて見比べられる。直すのはキーのあるコントローラー（ジョイントがリグで動いているなら、その元。inspect_node の trace で調べる）。誤りがあれば何も作らない。pin の結果の drift_after は、固定した場所に残ったずれ。作り直すときは replace に前の案の番号を渡す。', {
+    edits: z.array(edit).min(1).max(100).describe('上から順に行う'),
+    base: takeNumber.optional().describe('元にするテイクの番号（-1 はシーンのアニメーション。省略時はいまのテイク）'),
+    name: z.string().optional().describe('テイクの名前（何を直したか分かるもの）'),
+    range: z.array(z.number()).length(2).optional().describe('再生範囲（省略時は元と同じ）'),
+    replace: z.number().int().min(0).optional().describe('この番号の案（make_take で作ったもの）を置き換える'),
+    show: z.boolean().optional().describe('作ったテイクを利用者の画面に出す（既定 true）'),
+  }, CHANGE, async ({ show = true, ...a }) => reply(await link.call('takes.create', { ...a, show }, 600000)));
 
   const capture = async (a, w, h, extra) => {
     const views = toViews(a);
@@ -321,14 +360,20 @@ export function registerTools(server, link, env = process.env) {
     return reply(notes ? { ...state, notes } : state);
   });
 
-  tool('export_file', 'ファイルに書き出す', `画像を、利用者が決めた書き出し用のフォルダに保存する。同じ名前のファイルがあれば、番号を付けて別の名前にする（上書きしない）。元のシーンファイルは書き換えない。`, {
-    kind: z.enum(['image']).describe('image: 画像（PNG）'),
+  tool('export_file', 'ファイルに書き出す', `画像・シーン・テイクを、利用者が決めた書き出し用のフォルダに保存する。同じ名前のファイルがあれば、番号を付けて別の名前にする（上書きしない）。元のシーンファイルは書き換えない。`, {
+    kind: z.enum(['image', 'scene', 'takes']).describe('image: 画像（PNG） / scene: いまのシーンとテイクの一覧（.msv。ビューアで開ける） / takes: テイク（.msva）'),
     name: z.string().describe('ファイルの名前（フォルダは指定できない）'),
     width: z.number().int().min(16).max(4096).optional().describe('1 枚分の幅（既定 1920）'),
     height: z.number().int().min(16).max(4096).optional().describe('1 枚分の高さ（既定 1080）'),
     background: z.string().optional().describe('背景の色 #rrggbb か transparent'),
+    takes: z.array(takeNumber).optional().describe('takes で書き出すテイクの番号（省略時は一覧のすべて）'),
     ...lookFields,
-  }, CHANGE, async ({ kind: _k, name, width = 1920, height = 1080, background, ...a }) => {
+  }, CHANGE, async ({ kind, name, takes, width = 1920, height = 1080, background, ...a }) => {
+    if (kind !== 'image') {
+      const file = await outputPath(outputDir(env), name, kind === 'scene' ? '.msv' : '.msva');
+      const { path: _p, scene: _s, ...r } = await (kind === 'scene' ? link.call('scene.export', { path: file }, 600000) : link.call('takes.export', { path: file, takes }, 600000));
+      return reply({ saved: path.basename(file), folder: '書き出し用のフォルダ', ...r });
+    }
     const p = await outputPath(outputDir(env), name, '.png');
     const r = await capture(a, width, height, { path: p, background });
     return reply({ saved: path.basename(p), folder: '書き出し用のフォルダ', width: r.width, height: r.height, bytes: r.bytes });
