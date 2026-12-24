@@ -1,0 +1,46 @@
+{
+  "manifest_version": "0.3",
+  "name": "maya-scene-viewer",
+  "display_name": "Maya Scene Viewer",
+  "version": "0.0.0",
+  "description": "Maya Scene Viewer で開いているシーンを、Claude から見て・調べて・動かします",
+  "long_description": "この PC で動いている Maya Scene Viewer を、Claude から操作します。シーンを開く、いろいろな向き・フレームの画像を見る、ノードの値やリグのつながりを調べる、画面の表示を変える、画像を書き出す、などができます。\n\nビューアの側で［設定］→［外部からの操作を許可］をオンにしてください。画像・ノードの名前・位置などの値が、Claude のサービスに送られます。元のシーンファイルは書き換えません。",
+  "author": {
+    "name": "Maya Scene Viewer"
+  },
+  "icon": "icon.png",
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.mjs",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server/index.mjs"],
+      "env": {
+        "MSV_VIEWER": "${user_config.viewer}",
+        "MSV_OUTPUT_DIR": "${user_config.output_dir}"
+      }
+    }
+  },
+  "tools": [],
+  "compatibility": {
+    "platforms": ["win32", "darwin", "linux"],
+    "runtimes": {
+      "node": ">=20.0.0"
+    }
+  },
+  "user_config": {
+    "viewer": {
+      "type": "file",
+      "title": "MayaSceneViewer.exe の場所",
+      "description": "ビューアが動いていないときに、Claude が起動できるようにします（なくても、起動しているビューアは操作できます）",
+      "required": false
+    },
+    "output_dir": {
+      "type": "directory",
+      "title": "書き出し用のフォルダ",
+      "description": "Claude が画像などを保存するフォルダ。Claude が書き込むのはこのフォルダだけです",
+      "default": "${DOCUMENTS}/MayaSceneViewer",
+      "required": false
+    }
+  }
+}

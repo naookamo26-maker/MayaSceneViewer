@@ -78,7 +78,22 @@ export class ViewerApi {
     const list = [].concat(p.nodes);
     if (!list.length || list.length > 50) throw invalid('nodes は 1〜50 個で指定してください。', { param: 'nodes' });
     const ids = list.map((x) => this.nodeNames().find(x));
-    return { frame: this.app.clip ? this.app.frame : null, nodes: ids.map((ni) => nodeDetails(this.app, ni)) };
+    const read = () => ({ frame: this.app.clip ? this.app.frame : null, nodes: ids.map((ni) => nodeDetails(this.app, ni)) });
+    return p.frame === undefined || p.frame === this.app.frame ? read() : this.atFrame(p.frame, read);
+  }
+
+  /** フレームを変えて read し、元の表示に戻す（描く前に戻すので、画面には出ない） */
+  atFrame(frame, read) {
+    const plan = this.plan({ frame });
+    const snap = snapshotView(this.app);
+    this.quiet++;
+    try {
+      applyState(this.app, plan, { history: false });
+      return read();
+    } finally {
+      restoreView(this.app, snap, { history: true });
+      this.quiet--;
+    }
   }
 
   plan(state) { return validateState(state, stateContext(this.app, this.nodeNames())); }
@@ -127,6 +142,7 @@ export class ViewerApi {
     if (bg !== 'transparent') { ctx.fillStyle = bg; ctx.fillRect(0, 0, out.width, out.height); }
     const temporary = views.some((v) => v.plan);
     const snap = temporary ? snapshotView(app) : null;
+    const r = app.renderer, ratio = r.getPixelRatio(), size = r.getSize(new Vector2());
     let waited = false;
     this.quiet++;
     try {
@@ -145,6 +161,7 @@ export class ViewerApi {
     } finally {
       if (snap) restoreView(app, snap, { history: true });
       this.quiet--;
+      app.setCanvasSize(size.x, size.y, ratio);
       app.resize();                                              // 画面の大きさに戻して描き直す
     }
     const url = format === 'jpeg' ? out.toDataURL('image/jpeg', Math.min(Math.max(p.quality ?? 0.9, 0.1), 1)) : out.toDataURL('image/png');
@@ -153,25 +170,21 @@ export class ViewerApi {
     return res;
   }
 
-  /** いまの表示を、w × h で描いて ctx の (x, y) に写す（画面の大きさには戻さない） */
+  /** いまの表示を、w × h で描いて ctx の (x, y) に写す（描く大きさは戻さない。撮り終えたら capture が画面の大きさに戻す） */
   renderInto(ctx, x, y, w, h) {
-    const app = this.app, r = app.renderer;
-    const ratio = r.getPixelRatio(), size = r.getSize(new Vector2()), aspect = app.camera.aspect;
+    const app = this.app, aspect = app.camera.aspect;
     app.captureSize = { width: w, height: h };
     try {
-      r.setPixelRatio(1);
-      r.setSize(w, h, false);
+      app.setCanvasSize(w, h, 1);
       app.camera.aspect = w / h;
       app.camera.updateProjectionMatrix();
       if (this.marks) this.marks.sync();
       app.render();
-      ctx.drawImage(r.domElement, x, y, w, h);
+      ctx.drawImage(app.renderer.domElement, x, y, w, h);
     } finally {
       app.captureSize = null;
       app.camera.aspect = aspect;
       app.camera.updateProjectionMatrix();
-      r.setPixelRatio(ratio);
-      r.setSize(size.x, size.y, false);
     }
   }
 

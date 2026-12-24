@@ -308,10 +308,20 @@ class ViewerApp {
     if (!this.renderer || this.captureSize) return;
     const vp = document.getElementById('viewport');
     const w = Math.max(1, vp.clientWidth), h = Math.max(1, vp.clientHeight);
-    this.renderer.setSize(w, h, false);
+    this.setCanvasSize(w, h, this.renderer.getPixelRatio());
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.render();
+  }
+
+  /** 描く大きさを変える（同じなら何もしない。変えるたびに描画バッファが作り直されるので、大きさと画素比を 1 回で変える） */
+  setCanvasSize(w, h, ratio) {
+    const r = this.renderer, c = r.domElement;
+    if (c.width === Math.floor(w * ratio) && c.height === Math.floor(h * ratio) && r.getPixelRatio() === ratio) {
+      const s = r.getSize(new Vector2());
+      if (s.x === w && s.y === h) return;
+    }
+    r.setDrawingBufferSize(w, h, ratio);
   }
 
   requestRender() {
