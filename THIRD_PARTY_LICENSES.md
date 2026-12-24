@@ -1,5 +1,7 @@
 # サードパーティのライセンス
 
+AI アプリとの橋渡し（`mcp/server/index.mjs`・拡張 `.mcpb`）に入っているライブラリは [mcp/THIRD_PARTY_LICENSES.md](mcp/THIRD_PARTY_LICENSES.md) です。
+
 ## three.js r187（ma_viewer/web/viewer.bundle.js に同梱）
 
 https://github.com/mrdoob/three.js
