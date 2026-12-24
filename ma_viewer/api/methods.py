@@ -42,6 +42,10 @@ class Method(NamedTuple):
 
 P = Param
 _NODES = P("list|str", "ノード（パスか、1 つに決まる名前）の一覧")
+_TAKE = P("int", "このテイクで調べる（番号。-1 はシーンのアニメーション。省略時はいまのテイク。画面は変えない）")
+_OVERWRITE = P("bool", "同じ名前のファイルを上書きしてよいか（既定 false）")
+_WAIT = P("str", "どこまで待つか: animation（既定。アニメーションまで）・scene（形まで）・none（待たない）")
+_TIMEOUT = P("number", "待つ秒数の上限（既定 600）")
 _STATE = "表示の状態（state.get と同じ形。渡した項目だけ変える）"
 
 METHODS: Dict[str, Method] = {
@@ -49,9 +53,22 @@ METHODS: Dict[str, Method] = {
     "app.methods": Method("使える操作と引数の一覧", {}, "py", needs_scene=False),
     "scene.open": Method("ファイル（.ma・.msv・.json）を開く", {
         "path": P("str", "ファイルのパス", True),
-        "wait": P("str", "どこまで待つか: animation（既定。アニメーションまで）・scene（形まで）・none（待たない）"),
-        "timeout": P("number", "待つ秒数の上限（既定 600）"),
+        "wait": _WAIT,
+        "timeout": _TIMEOUT,
     }, "py", True, False),
+    "scene.open_maya": Method("Maya で開いているシーンを読み込む（Maya の中のビューアだけ）", {
+        "selection": P("bool", "Maya で選択しているノード以下だけ（既定 false）"),
+        "wait": _WAIT,
+        "timeout": _TIMEOUT,
+    }, "py", True, False),
+    "scene.export": Method("いまのシーンをパッケージ（.msv）に書き出す（テイクの一覧も入る）", {
+        "path": P("str", "書き出し先（.msv）", True),
+        "textures": P("str", "テクスチャ: albedo・all・none（省略時は、ビューアの書き出しの設定）"),
+        "max_size": P("int", "テクスチャの長い辺の上限（省略時は、ビューアの書き出しの設定）"),
+        "quality": P("int", "テクスチャの品質 1〜100（省略時は、ビューアの書き出しの設定）"),
+        "view": P("bool", "いまの表示の状態も入れる（省略時は、ビューアの書き出しの設定）"),
+        "overwrite": _OVERWRITE,
+    }, "py", True),
     "scene.close": Method("開いているシーンを閉じる", {}, "py", True, False),
     "scene.info": Method("シーンの概要（数・範囲・カメラ・警告）", {
         "warnings": P("bool", "警告の文章も返す（既定 false。数だけ）"),
@@ -83,11 +100,13 @@ METHODS: Dict[str, Method] = {
         "min_frames": P("int", "区間として数える、続いたフレームの数（既定 1）"),
         "gap": P("int", "この数までの途切れはつなげて 1 つの区間にする（既定 0）"),
         "values": P("bool", "フレームごとの値も返す（既定 true。false なら、まとめと区間だけ）"),
+        "take": _TAKE,
     }),
     "anim.keys": Method("ノードを動かすキー（フレーム・値・接線の種類）", {
         "nodes": P("list|str", "ノード（パスか、1 つに決まる名前）の一覧（最大 100）", True),
         "attrs": P("list", "属性（tx・ry など。t・r・s なら 3 成分）"),
         "range": P("list", "この範囲のキーだけ [開始, 終了]"),
+        "take": _TAKE,
     }),
     "skin.weights": Method("スキンのウェイト。何も付けなければインフルエンスごとのまとめ", {
         "mesh": P("str", "メッシュ（メッシュか transform の名前）", True),
@@ -132,12 +151,35 @@ METHODS: Dict[str, Method] = {
         "views": P("list", "[{label, state}] を並べた 1 枚にする（最大 16）"),
         "columns": P("int", "views を並べる列の数"),
         "path": P("str", "このファイルに保存する（省略時は返事に入れる）"),
-        "overwrite": P("bool", "同じ名前のファイルを上書きしてよいか（既定 false）"),
+        "overwrite": _OVERWRITE,
     }),
     "events.wait": Method("出来事（読み込み・選択・フレーム・テイクなど）を待つ", {
         "after": P("int", "この番号より後の出来事（省略時はいまから）"),
         "timeout": P("number", "待つ秒数の上限（既定 30、最大 300）"),
     }, "py", needs_scene=False),
+    "takes.list": Method("テイクの一覧（番号・名前・範囲・当てる先）", {}),
+    "takes.add": Method("ファイルのテイクを一覧に足す（.msva。.ma・.msv・.json なら、そのアニメーションを取り出す）", {
+        "path": P("str", "ファイルのパス", True),
+        "timeout": _TIMEOUT,
+    }, "py", True),
+    "takes.create": Method("キーを直した案を、新しいテイクとして作る。元のシーンとテイクは変えない。誤りがあれば何も作らない", {
+        "edits": P("list", "直し方 [{op, node, …}] を順に行う。op は set・offset・scale・hold・smooth・shift・delete・pin", True),
+        "base": P("int", "元にするテイクの番号（-1 はシーンのアニメーション。省略時はいまのテイク）"),
+        "name": P("str", "テイクの名前（省略時は「元の名前 案」）"),
+        "range": P("list", "再生範囲 [開始, 終了]（省略時は元と同じ）"),
+        "show": P("bool", "作ったテイクに切り替えて見せる（既定 false）"),
+        "replace": P("int", "takes.create で前に作ったテイク（番号）を、新しい案に置き換える"),
+    }, "js", True),
+    "takes.remove": Method("テイクを一覧から消す（ファイルは消さない）", {
+        "takes": P("list|int", "テイクの番号", True),
+    }, "js", True),
+    "takes.export": Method("テイクを .msva に書き出す", {
+        "path": P("str", "書き出し先（.msva）", True),
+        "takes": P("list|int", "テイクの番号（-1 はシーンのアニメーション。省略時は一覧のすべて）"),
+        "overwrite": _OVERWRITE,
+    }, "js", True),
+    "history.undo": Method("元に戻す（利用者の Ctrl+Z と同じ。ポーズ確認など）", {}, "js", True),
+    "history.redo": Method("やり直す", {}, "js", True),
     "session.restore": Method("外部からの操作を始める前の表示に戻す", {}, "js", True),
 }
 

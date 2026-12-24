@@ -6,7 +6,7 @@ import { sideFromName } from './controlRoles.js';
 import { collectChannels, curveAxis } from './curveEditor.js';
 import { vertexWorldPosition, worldMatrixOf } from './sceneBuilder.js';
 import { vertexWeights } from './weights.js';
-import { ApiError, applyState, invalid, restoreView, snapshotView } from './apiState.js';
+import { ApiError, applyState, invalid, readyTakes, restoreView, snapshotView } from './apiState.js';
 import { round, shownLocal } from './apiQueries.js';
 
 const MAX_FRAMES = 20000;
@@ -101,24 +101,47 @@ export function unwrap(values) {
 
 // ---------------------------------------------------------------------- フレームを動かして読む
 /**
- * frames を順に表示の評価で動かし、read(番号) を呼ぶ。描く前に元の表示に戻すので、画面には出ない。
- * 長いときは、ときどき元に戻して画面に制御を返す
+ * 一時的に表示の状態 plan（validateState の結果）とテイク entry を当てて run し、元の表示に戻す（描く前に戻すので、画面には出ない）。
+ * entry は一覧にないもの（作りかけの案）でもよい
  */
-export async function overFrames(api, frames, read) {
+export function during(api, plan, entry, run) {
+  const app = api.app;
+  const added = entry && !app.takes.includes(entry);
+  const snap = snapshotView(app);
+  api.quiet++;
+  try {
+    if (added) app.takes.push(entry);
+    if (entry && app.takes[app.activeTake] !== entry && !app.setTake(app.takes.indexOf(entry), { quiet: true })) throw new ApiError('internal', 'テイクを当てられませんでした。');
+    applyState(app, { ...plan, playing: false }, { history: false });
+    return run();
+  } finally {
+    restoreView(app, snap, { history: true });
+    if (added) { app.takes.splice(app.takes.indexOf(entry), 1); app.takePanel.render(); }
+    api.quiet--;
+  }
+}
+
+/** 番号のテイク（省略・いまのテイクなら null）。-1 はシーンのアニメーション（{ take: -1 }） */
+export function takePlan(app, n) {
+  if (n === undefined) return {};
+  const ready = readyTakes(app);
+  if (n !== -1 && !ready[n]) throw invalid(`take は -1（シーンのアニメーション）${ready.length ? `〜${ready.length - 1}` : 'だけです（テイクはありません）'}。`, { param: 'take' });
+  return { take: n };
+}
+
+/**
+ * frames を順に表示の評価で動かし、read(番号) を呼ぶ。描く前に元の表示に戻すので、画面には出ない。
+ * 長いときは、ときどき元に戻して画面に制御を返す。plan・entry: そのあいだの表示の状態とテイク（during と同じ）
+ */
+export async function overFrames(api, frames, read, plan = {}, entry = null) {
   const app = api.app, data = app.data;
   let i = 0;
   while (i < frames.length) {
-    const snap = snapshotView(app);
-    api.quiet++;
-    try {
+    during(api, { ...plan, frame: frames[i] }, entry, () => {
       const t0 = performance.now();
-      applyState(app, { frame: frames[i], playing: false }, { history: false });
       read(i++);
       while (i < frames.length && performance.now() - t0 < CHUNK_MS) { app.applyFrame(frames[i], true); read(i++); }
-    } finally {
-      restoreView(app, snap, { history: true });
-      api.quiet--;
-    }
+    });
     if (i < frames.length) {
       await new Promise((ok) => { setTimeout(ok, 0); });
       if (app.data !== data || !app.built) throw new ApiError('scene_changed', '測っているあいだに、シーンが変わりました。');
@@ -140,7 +163,7 @@ const KEYS = {
 
 /** 測るもの 1 つを確かめて、フレームごとに読む関数と、読んだ並びを仕上げる関数を作る */
 function prepareMeasure(api, m, i, frames) {
-  const app = api.app, names = api.nodeNames(), param = `measures[${i}]`;
+  const app = api.app, names = api.nodeNames(), param = `measures[${i}]`, { fps } = app.clip;
   if (!m || typeof m !== 'object' || !KEYS[m.type]) throw invalid(`${param}.type は ${Object.keys(KEYS).join('・')} のどれかです。`, { param, allowed: Object.keys(KEYS) });
   const allowed = ['id', 'type', ...KEYS[m.type]];
   for (const k of Object.keys(m)) if (!allowed.includes(k)) throw invalid(`${param}（${m.type}）に ${k} はありません。`, { param: `${param}.${k}`, allowed });
@@ -164,7 +187,6 @@ function prepareMeasure(api, m, i, frames) {
     } else {
       out.unit = '長さ / 秒';
       out.finish = () => {
-        const fps = app.clip.fps;
         out.values = out.raw.map((v, k) => (k ? (lengthOn(v.clone().sub(out.raw[k - 1]), axes) / (frames[k] - frames[k - 1])) * fps : null));
         if (frames.length > 1) out.values[0] = out.values[1];                    // 最初のフレームは、次のフレームまでの速さ
       };
@@ -210,11 +232,14 @@ function prepareMeasure(api, m, i, frames) {
 
 /** rig.sample: フレームごとの値と、条件に合う区間 */
 export async function sample(api, p) {
-  const app = api.app;
-  if (!app.clip) throw new ApiError('no_animation', 'このシーンにはアニメーションがないので、フレームごとの値は測れません。');
+  const app = api.app, plan = takePlan(app, p.take);
+  if (!app.clip && !(p.take >= 0)) throw new ApiError('no_animation', 'このシーンにはアニメーションがないので、フレームごとの値は測れません。');
   if (!Array.isArray(p.measures) || !p.measures.length || p.measures.length > MAX_MEASURES) throw invalid(`measures は 1〜${MAX_MEASURES} 個です。`, { param: 'measures' });
-  const frames = frameList(p.frames, app.clip);
-  const list = p.measures.map((m, i) => prepareMeasure(api, m, i, frames));
+  const { frames, list, fps } = during(api, plan, null, () => {
+    if (!app.clip) throw new ApiError('no_animation', 'シーンのアニメーションはありません。テイクの番号を take に渡してください。');
+    const fr = frameList(p.frames, app.clip);
+    return { frames: fr, list: p.measures.map((m, i) => prepareMeasure(api, m, i, fr)), fps: app.clip.fps };
+  });
   if (new Set(list.map((m) => m.id)).size < list.length) throw invalid('measures の id が重なっています。', { param: 'measures' });
   const where = (p.where || []).map((w, i) => {
     const m = list.find((x) => x.id === (w && w.measure));
@@ -226,9 +251,9 @@ export async function sample(api, p) {
     if (m.type === 'position' && axesOf(p.measures[list.indexOf(m)], 'measures').length > 1) throw invalid('where に使う position は、axis を x・y・z のどれか 1 つにしてください。', { param: `where[${i}]` });
     return { m, above, below };
   });
-  await overFrames(api, frames, (k) => { for (const m of list) m.read(k); });
+  await overFrames(api, frames, (k) => { for (const m of list) m.read(k); }, plan);
 
-  const out = { frames: { start: frames[0], end: frames[frames.length - 1], count: frames.length, fps: app.clip.fps }, measures: [] };
+  const out = { frames: { start: frames[0], end: frames[frames.length - 1], count: frames.length, fps }, measures: [] };
   for (const m of list) {
     m.finish();
     const r = { id: m.id, type: m.type, unit: m.unit };
@@ -265,6 +290,7 @@ export async function sample(api, p) {
 const nameIn = (table, v) => { const e = Object.entries(table).find(([, x]) => x === v); return e ? e[0].toLowerCase() : `type${v}`; };
 
 export function keysOf(api, p) {
+  if (p.take !== undefined) return during(api, takePlan(api.app, p.take), null, () => keysOf(api, { ...p, take: undefined }));
   const app = api.app;
   if (!app.clip) throw new ApiError('no_animation', 'このシーンにはアニメーションがありません。');
   const nodes = [].concat(p.nodes).map((n) => api.nodeNames().find(n));

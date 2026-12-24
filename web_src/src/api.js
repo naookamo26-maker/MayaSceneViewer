@@ -6,6 +6,7 @@ import { Vector2 } from 'three';
 import { ApiError, applyState, describeState, invalid, NodeNames, restoreView, snapshotView, stateContext, validateState } from './apiState.js';
 import { findNodes, nodeDetails, sceneInfo, traceRig } from './apiQueries.js';
 import { keysOf, sample, skinWeights } from './apiMeasure.js';
+import { createTake, exportTakes, listTakes, removeTakes } from './apiTakes.js';
 import { ApiPanel } from './apiPanel.js';
 import { Marks } from './marks.js';
 
@@ -15,7 +16,7 @@ const TEXTURE_WAIT_MS = 15000;
 const SESSION_MS = 5 * 60 * 1000;
 const DEFAULT_BACKGROUND = '#3a424a';
 /** 表示を変える操作（最初の 1 回の前に、いまの表示を写しておく。［AI の操作の前に戻す］で戻す） */
-const CHANGES = new Set(['state.set', 'view.frame', 'marks.set']);
+const CHANGES = new Set(['state.set', 'view.frame', 'marks.set', 'takes.create', 'takes.remove', 'history.undo', 'history.redo']);
 
 export class ViewerApi {
   constructor(app) {
@@ -42,6 +43,12 @@ export class ViewerApi {
       'state.set': (p) => this.setState(p),
       'view.frame': (p) => this.setState({ camera: { mode: 'fit', nodes: p.nodes === undefined ? [] : [].concat(p.nodes), direction: p.direction, margin: p.margin } }),
       'image.capture': (p) => this.capture(p),
+      'takes.list': () => listTakes(app),
+      'takes.create': (p) => createTake(this, p),
+      'takes.remove': (p) => removeTakes(app, p),
+      'takes.export': (p) => exportTakes(app, p),
+      'history.undo': () => this.history('undo'),
+      'history.redo': () => this.history('redo'),
       'session.restore': () => this.restore(),
     };
   }
@@ -112,6 +119,14 @@ export class ViewerApi {
     const out = { state: describeState(this.app) };
     if (notes.length) out.notes = notes;
     return out;
+  }
+
+  /** 利用者と同じ、元に戻す・やり直し（ポーズ確認・表示） */
+  history(what) {
+    const { history } = this.app, stack = what === 'undo' ? history.undoStack : history.redoStack;
+    const label = stack.length ? stack[stack.length - 1].label : null;
+    const done = this.app[what]();
+    return { done, label: done ? label : null, can_undo: history.canUndo, can_redo: history.canRedo };
   }
 
   // ------------------------------------------------------------------ 画像

@@ -740,6 +740,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self._take_worker = None
         self._take_queue = []              # 順番待ちのテイクのファイル（読み込み中の行の id つき）
         self._take_seq = 0
+        self._take_item = {}
 
         self._build_log_dock()
         self._build_actions()
@@ -1166,7 +1167,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         if path.lower().endswith(TAKE_EXT):              # テイクだけのファイル: いまのシーンの一覧に足す
             self.load_take_files([path])
             return 0
-        self._take_queue.clear()                         # 新しいシーンを開く: 順番待ちのテイクは読まない（一覧も空になる）
+        self._drop_take_queue()                          # 新しいシーンを開く: 順番待ちのテイクは読まない（一覧も空になる）
         if path.lower().endswith(".mb"):
             self._error("Maya バイナリ (.mb) は読み込めません。Maya で .ma として保存し直してください。")
             return 0
@@ -1614,18 +1615,23 @@ class ViewerWindow(QtWidgets.QMainWindow):
                            got)
 
     def _write_package(self, scene, path, opts, src_path, view, takes="keep"):
+        try:
+            r = self.write_package_file(scene, path, opts, src_path, view, takes)
+        except Exception as exc:  # noqa: BLE001
+            self.log("error", traceback.format_exc())
+            self._error("書き出せませんでした。\n%s" % exc)
+            return
+
+    def write_package_file(self, scene, path, opts, src_path, view, takes="keep") -> dict:
+        """パッケージを書いて、結果をログとステータスバーに出す（失敗すれば例外）。戻り値は package.write_package と同じ"""
         from . import package
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         try:
             source = package.Package(src_path) if src_path and os.path.isfile(src_path) else None
             r = package.write_package(scene, path, textures=opts["textures"], max_size=opts["maxSize"],
                                       quality=opts["quality"], source=source, view=view, takes=takes)
-        except Exception as exc:  # noqa: BLE001
+        finally:
             QtWidgets.QApplication.restoreOverrideCursor()
-            self.log("error", traceback.format_exc())
-            self._error("書き出せませんでした。\n%s" % exc)
-            return
-        QtWidgets.QApplication.restoreOverrideCursor()
         size = "%.2f MB" % (r["size"] / 1048576.0)
         used = dict(opts, view=bool(r["view"]))
         summary = self.package_options_summary(used)
@@ -1635,7 +1641,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
                     "・テイク %d 個" % r["takes"] if r.get("takes") else ""))
         for w in r["warnings"]:
             self.log("warn", w)
-
+        return r
 
     # ------------------------------------------------------------------ テイク
     def import_takes_dialog(self):
@@ -1672,15 +1678,31 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self.log("info", "Maya で開いているシーンからテイクを取り出します: %s" % name)
         self._queue_take_loads([{"name": name, "maya": st}], -1, False)
 
-    def load_take_files(self, paths, at: int = -1, drop: bool = False):
+    def _drop_take_queue(self):
+        """順番待ちのテイクを読まないことにする"""
+        waiting, self._take_queue = self._take_queue, []
+        for it in waiting:
+            self._take_loaded(it, "別のシーンを開いたため、読み込みを取りやめました")
+
+    @staticmethod
+    def _take_loaded(it, error: str = ""):
+        """1 つ読み終えた（error: 足せなかった理由）。頼んだ側（done のある項目）に知らせる"""
+        done = it.pop("done", None)
+        if done is not None:
+            done(error)
+
+    def load_take_files(self, paths, at: int = -1, drop: bool = False, done=None):
         """ファイルからテイクを読んで、テイクの一覧の at の位置に足す（ファイル名の順）。.msva はテイクをそのまま、
         .ma・.msv・共通 JSON はメッシュなどを外したシーンを渡して、ビューアがアニメーションから取り出す。
-        まずファイルごとに読み込み中の行を足し、読み込みスレッドで 1 つずつ読んで、読み終えたものから置き換える"""
+        まずファイルごとに読み込み中の行を足し、読み込みスレッドで 1 つずつ読んで、読み終えたものから置き換える。
+        done(error): ファイルごとに、足し終えたとき（error は足せなかった理由。足せれば空）に呼ぶ"""
         if self.current_scene is None:
             self.statusBar().showMessage("先にシーンを開いてください（テイクはシーンに当てて使います）", 6000)
             return
         if self._thread is not None:
             self.statusBar().showMessage("シーンを読み込み中です。完了してからテイクを読み込んでください。", 5000)
+            if done is not None:
+                done("シーンを読み込み中です。終わってから、もう一度試してください")
             return
         paths = sorted(paths, key=lambda p: os.path.basename(p).lower())
         # いま開いているシーンのファイル自身は、テイクとして足さない（同じファイルの重複は、ビューアが一覧と比べて弾く）
@@ -1694,7 +1716,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
             return
         self.log("info", "テイクを読み込みます: %s" % "・".join(os.path.basename(p) for p in paths))
         self._queue_take_loads([{"name": os.path.basename(p), "path": p,
-                                 "key": "path:" + os.path.normcase(os.path.abspath(p))} for p in paths], at, drop)
+                                 "key": "path:" + os.path.normcase(os.path.abspath(p)), "done": done} for p in paths], at, drop)
 
     def _queue_take_loads(self, items, at: int, drop: bool):
         """読み込み中の行を足し、順番待ちに入れる（読み込み中なら、終わってから読む）"""
@@ -1711,6 +1733,9 @@ class ViewerWindow(QtWidgets.QMainWindow):
             except ValueError:
                 ids = []
             self._take_queue.extend(by_id[i] for i in ids if i in by_id)
+            for i, it in by_id.items():
+                if i not in ids:
+                    self._take_loaded(it, "同じファイルのテイクが、すでに一覧にあります")
             self._next_take_load()
         self.viewer.run_js("window.mayaViewer && window.mayaViewer.beginTakeLoads ? window.mayaViewer.beginTakeLoads(%s, %d) : '[]'"
                            % (json.dumps(json.dumps([{"id": it["id"], "name": it["name"], "key": it.get("key", "")}
@@ -1727,6 +1752,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self._take_thread.started.connect(self._take_worker.run)
         # 信号はウィンドウのメソッドで受ける（画面のスレッドで動く。ラムダにつなぐと読み込みスレッドで動いてしまう）
         self._take_drop = it["drop"]
+        self._take_item = it
         self._take_worker.progress.connect(self._on_take_progress)
         self._take_worker.finished.connect(self._on_take_read)
         self._take_worker.finished.connect(self._take_thread.quit)
@@ -1747,6 +1773,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
 
     @Slot(str, object, object, str)
     def _on_take_read(self, item_id, source, notes, error):
+        reason = ""
         for n in notes:
             self.log("warn", n)
         if error:
@@ -1760,6 +1787,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
                                % (json.dumps(item_id), json.dumps(reason, ensure_ascii=True)))
         else:
             self.viewer.end_take_load(item_id, source, self._take_drop)
+        self._take_loaded(self._take_item, reason)
         if not self._take_queue and self._take_thread is None:
             self.statusBar().clearMessage()
 
@@ -1892,14 +1920,18 @@ class ViewerWindow(QtWidgets.QMainWindow):
     def api_enabled(self) -> bool:
         return self._api is not None and self._api.server is not None
 
+    def api_dispatcher(self):
+        """外部からの操作の受付（なければ作る。接続は set_api_enabled で始める）"""
+        if self._api is None:
+            from .api.dispatcher import Dispatcher
+            self._api = Dispatcher(self)
+        return self._api
+
     def set_api_enabled(self, on: bool, launch: str = "") -> bool:
         """外部からの操作を受け付ける・やめる。launch: 起動したプログラムが渡した合図（--api-id）。戻り値: 受け付けているか"""
         if on:
-            from .api.dispatcher import Dispatcher
-            if self._api is None:
-                self._api = Dispatcher(self)
             try:
-                self._api.start(launch)
+                self.api_dispatcher().start(launch)
             except OSError as exc:
                 self.log("error", "外部からの操作を受け付けられません: %s" % exc)
             else:
@@ -1913,7 +1945,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         return self.api_enabled
 
     API_NOTE = ("この PC で動いている AI アプリ（Claude Desktop・Claude Code など）やプログラムが、このビューアでシーンを開く・"
-                "視点や表示を変える・画像を撮る・値を読むことができるようになります。\n\n"
+                "視点や表示を変える・画像を撮る・値を読む・直した動きを新しいテイクとして足す・ファイルに書き出すことができるようになります。\n\n"
                 "AI アプリから使うと、ビューアの画像、ノードの名前、位置などの値が、その AI のサービスに送られます。"
                 "社外に出せないシーンでは、使ってよいか確かめてください。\n\n"
                 "この PC の外からは接続できません。AI が操作しているあいだは画面に表示が出て、いつでも止められます。"

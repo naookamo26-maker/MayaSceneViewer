@@ -50,6 +50,13 @@ def png_size(data):
     return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
 
 
+def same_image(a, b, tolerance=24):
+    """見た目が同じか。開いた直後は、小さなジョイントの縁の色がごくわずかに変わることがある（ソフトウェアの描画で 40 画素・12/255 まで）"""
+    from PySide6.QtGui import QImage
+    x, y = (bytes(QImage.fromData(base64.b64decode(d)).convertToFormat(QImage.Format.Format_RGB888).constBits()) for d in (a, b))
+    return len(x) == len(y) and max(abs(p - q) for p, q in zip(x, y)) <= tolerance
+
+
 def raw(info, body, **headers):
     conn = http.client.HTTPConnection("127.0.0.1", info["port"], timeout=10)
     h = {"Authorization": "Bearer " + info["token"], "Content-Type": "application/json"}
@@ -68,7 +75,7 @@ WALK = {"foot.tx": [(1, 0), (10, 10), (16, 10), (20, 14), (30, 14), (40, 30)],
 def write_ma(path, anim):
     lines = ['//Maya ASCII 2025 scene', 'requires maya "2025";', 'currentUnit -l centimeter -a degree -t film;',
              'createNode transform -n "root";', 'createNode joint -n "body" -p "root";', '\tsetAttr ".t" -type "double3" 0 20 0 ;',
-             'createNode joint -n "foot" -p "root";']
+             'createNode joint -n "foot" -p "root";', 'createNode joint -n "hand" -p "body";', '\tsetAttr ".t" -type "double3" 5 0 0 ;']
     for i, (plug, keys) in enumerate(anim.items()):
         attr = plug.split(".")[1]
         lines += ['createNode animCurveT%s -n "c%d";' % ("A" if attr[0] == "r" else "L", i), '\tsetAttr ".tan" 2;',
@@ -97,7 +104,7 @@ def measure(v, win, gui):
     where = v.nodes.get(nodes="foot", frame=18)["nodes"][0]["world"]["position"]
     at = r["at"].index(18)
     check(all(abs(a - b) < 1e-3 for a, b in zip(m["p"]["values"][at], where)), "画面の値と同じ: %s" % where)
-    check(v.state.get() == before and v.image.capture(width=320, height=240)["data"] == img0, "測っても、画面は変わらない")
+    check(v.state.get() == before and same_image(v.image.capture(width=320, height=240)["data"], img0), "測っても、画面は変わらない")
     check(not v.app.info()["load"].get("error") and gui(lambda: win.a_undo.isEnabled()) is False, "測っても、元に戻す履歴は増えない")
     check("values" not in v.rig.sample(measures=[{"type": "position", "of": "foot"}], values=False)["measures"][0], "まとめだけを返す")
     fails("invalid_params", lambda: v.rig.sample(measures=[{"type": "position", "of": "foot"}], where=[{"measure": "x", "above": 1}]), "ない測り方の条件")
@@ -128,6 +135,92 @@ def measure(v, win, gui):
     check(one["influenced"] == w["influences"][0]["vertices"] and abs(sum(x["weight"] for x in got["weights"]) - 1) < 1e-3, "ジョイント・頂点ごとのウェイト")
     check(v.marks.set(items=[{"type": "vertices", "mesh": mesh, "vertices": vs, "values": [0, 0.5, 1]}])["count"] == 1, "頂点に色を付ける")
     fails("no_animation", lambda: v.rig.sample(measures=[{"type": "position", "of": mesh}]), "アニメーションがない")
+
+
+def takes(v, win, gui):
+    """直す案を作る: takes.*・scene.export・history"""
+    path = write_ma(os.path.join(TMP, "walk2.ma"), WALK)
+    src = open(path, encoding="utf-8").read()
+    v.scene.open(path=path)
+    slide = {"id": "x", "type": "position", "of": "foot", "axis": "x"}
+
+    def xs(take=None, of="foot", axis="x", frames=(5, 12, 16, 20, 30, 38)):
+        return v.rig.sample(measures=[dict(slide, of=of, axis=axis)], frames=list(frames), take=take)["measures"][0]["values"]
+    before, img0, old = v.state.get(), v.image.capture(width=320, height=240)["data"], xs()
+
+    r = v.takes.create(name="足を止める", edits=[{"op": "pin", "node": "foot", "range": [10, 30], "axis": "xz", "blend": 2}])
+    new = xs(r["index"])
+    check(r["index"] == 0 and r["name"] == "足を止める" and abs(r["pinned"][0]["drift_before"] - 4) < 1e-3 and r["pinned"][0]["drift_after"] < 1e-3, "足を止めた案を作る: %s" % r["pinned"])
+    check(new[1:5] == [10] * 4 and abs(new[0] - old[0]) < 1e-3 and abs(new[5] - old[5]) < 1e-3, "範囲の中は止まり、外は元のまま: %s → %s" % (old, new))
+    check(v.state.get() == before and xs() == old and gui(lambda: win.a_undo.isEnabled()) is False, "作っても、表示の状態・元のアニメーション・履歴は変わらない")
+    check(same_image(v.image.capture(width=320, height=240)["data"], img0), "作っても、画面は変わらない")
+    h = v.takes.create(edits=[{"op": "pin", "node": "hand", "range": [5, 20], "at": 8}])
+    check(h["pinned"][0]["drift_before"] > 1 and h["pinned"][0]["drift_after"] < 0.01 and h["name"] == "シーン 案", "親が回っていても、キーのないノードを止められる: %s" % h["pinned"])
+    check(v.takes.list()["active"] == -1 and [t["name"] for t in v.takes.list()["takes"]] == ["足を止める", "シーン 案"], "テイクの一覧")
+
+    r2 = v.takes.create(base=0, replace=1, show=True, name="足を止める", edits=[
+        {"op": "offset", "node": "foot", "attrs": ["ty"], "value": 1}, {"op": "hold", "node": "body", "attrs": ["rz"], "range": [10, 20], "blend": 2},
+        {"op": "set", "node": "hand", "attr": "rx", "keys": [[1, 0], [40, 90]], "tangent": "linear"}])
+    st = v.state.get()
+    check(r2["index"] == 1 and r2["name"] == "足を止める 2" and r2["base"] == "足を止める" and st["takes"]["active"] == 1, "案を元に作り直し、画面に出す")
+    k = v.anim.keys(nodes=["hand", "body"], take=1)["curves"]
+    rz = [x[:2] for x in next(c for c in k if c["attr"] == "rz")["keys"]]
+    check(abs(xs(1, axis="y")[1] - 1.5) < 1e-3 and xs(1)[1:5] == [10] * 4 and [x[0] for x in rz] == [1, 8, 10, 20, 22, 40] and rz[2][1] == rz[3][1], "値を足す・同じ値にする・前の案の直しも残る: %s" % rz)
+    check([x[:2] for x in next(c for c in k if c["attr"] == "rx")["keys"]] == [[1, 0], [40, 90]], "キーのなかった属性に、キーを置く")
+    v.session.restore()
+    check(v.state.get()["takes"]["active"] == -1 and xs() == old, "操作の前に戻すと、元のアニメーションに戻る（案は一覧に残る）")
+
+    n = len(v.takes.list()["takes"])
+    e = fails("invalid_params", lambda: v.takes.create(edits=[{"op": "hold", "node": "foot", "attrs": ["tx"]}]), "範囲のない hold")
+    check(e is not None and "range" in e.data["param"], "どの項目かが分かる")
+    fails("invalid_params", lambda: v.takes.create(edits=[{"op": "offset", "node": "foot", "attrs": ["tx"], "value": 1}, {"op": "delete", "node": "foot", "attrs": ["tx"], "range": [0, 99]}]), "キーがなくなる直し方")
+    fails("invalid_params", lambda: v.takes.create(edits=[{"op": "smooth", "node": "root"}]), "キーのないノード")
+    fails("invalid_params", lambda: v.takes.create(edits=[{"op": "offset", "node": "foot", "attrs": ["nai"], "value": 1}]), "ない属性")
+    fails("node_not_found", lambda: v.takes.create(edits=[{"op": "smooth", "node": "nai"}]), "ないノード")
+    check(len(v.takes.list()["takes"]) == n, "誤りがあれば、何も作らない")
+
+    out = os.path.join(TMP, "fix.msva")
+    r = v.takes.export(path=out, takes=[0])
+    check(r["takes"] == ["足を止める"] and os.path.getsize(out) == r["bytes"] and "data" not in r, "テイクを書き出す")
+    fails("file_exists", lambda: v.takes.export(path=out), "同じ名前のファイルは、上書きしない")
+    msv = os.path.join(TMP, "fix.msv")
+    r = v.scene.export(path=msv, view=True)
+    check(r["takes"] == 2 and r["view"] and os.path.getsize(msv) == r["bytes"], "シーンとテイクを .msv に書き出す")
+    fails("invalid_params", lambda: v.scene.export(path=out), "拡張子が違う")
+    check([len(v.takes.remove(takes=[1])["takes"]), len(v.takes.remove(takes=0)["takes"])] == [1, 0], "一覧から消す")
+    fails("invalid_params", lambda: v.takes.create(replace=0, edits=[{"op": "smooth", "node": "foot"}]), "ない番号")
+    r = v.takes.add(path=out)
+    check(r["added"] == 1 and max(abs(a - b) for a, b in zip(xs(0), new)) < 1e-4, "書き出したテイクを足すと、同じ動き")
+    fails("load_failed", lambda: v.takes.add(path=out), "同じファイルは 2 回足さない")
+    fails("invalid_params", lambda: v.takes.create(replace=0, edits=[{"op": "smooth", "node": "foot"}]), "利用者のテイクは置き換えない")
+    fails("load_failed", lambda: v.takes.add(path=SAMPLE("sample_arm.ma")), "アニメーションのないファイル")
+    fails("invalid_params", lambda: v.takes.add(path=path), "開いているシーン自身")
+
+    v.state.set(poses=[{"path": "body", "r": [0, 30, 0]}])
+    p = v.takes.create(edits=[{"op": "pin", "node": "foot", "range": [10, 30], "axis": "xz", "blend": 2}])
+    check(max(abs(a - b) for a, b in zip(xs(p["index"]), new)) < 1e-4 and len(v.state.get()["poses"]) == 1, "ポーズ確認で動かした分は、案に入らない（表示には残る）")
+    u = v.history.undo()
+    check(u["done"] and u["label"] and v.state.get()["poses"] == [] and v.history.redo()["done"] and len(v.state.get()["poses"]) == 1, "元に戻す・やり直す")
+    check(v.scene.open(path=msv)["takes"] and xs(0)[1:5] == [10] * 4, "書き出した .msv を開くと、案も入っている")
+    check(open(path, encoding="utf-8").read() == src, "元のファイルは変わらない")
+
+    # アニメーションレイヤーを通して動いているもの・リグの接続で動いているもの・アニメーションのないシーン
+    v.scene.open(path=SAMPLE("ik_sample.ma"))
+    fails("not_keyable", lambda: v.takes.create(edits=[{"op": "set", "node": "q_jnt", "attr": "rx", "value": 10}]), "リグの接続で動くジョイントには、キーを打てない")
+    fails("not_keyable", lambda: v.takes.create(edits=[{"op": "set", "node": "rp4_b", "attr": "rz", "value": 10}]), "IK で動くジョイントにも、キーを打てない")
+    fails("not_maya", lambda: v.scene.open_maya(), "Maya の外")
+    v.scene.open(path=SAMPLE("rig6_sample.ma"))
+    layered = {"id": "a", "type": "channel", "of": "lay_jnt", "attr": "rx"}
+    old = v.rig.sample(measures=[layered])["measures"][0]["values"]
+    r = v.takes.create(edits=[{"op": "offset", "node": "lay_jnt", "attrs": ["rx"], "value": 5}])
+    new = v.rig.sample(measures=[layered], take=r["index"])["measures"][0]["values"]
+    check(max(abs(b - a - 5) for a, b in zip(old, new)) < 1e-2 and "レイヤー" in r["notes"][0], "レイヤーを通して動く属性は、キーに焼き込んでから直す")
+    v.scene.open(path=SAMPLE("sample_arm.ma"))
+    j = v.nodes.find(type="joint")["nodes"][1]["path"]
+    r = v.takes.create(name="新しい動き", show=True, edits=[{"op": "set", "node": j, "attr": "rz", "keys": [[1, 0], [24, 45]]}])
+    check(r["frames"] == [1, 24] and v.state.get()["takes"]["active"] == 0, "アニメーションのないシーンにも、動きを付けられる")
+    val = v.rig.sample(measures=[{"type": "channel", "of": j, "attr": "rz"}], frames=[24])["measures"][0]["values"][0]
+    check(abs(val - 45) < 1e-3, "付けた動きになる（%s）" % val)
 
 
 def scenario(win, gui):
@@ -269,6 +362,7 @@ def scenario(win, gui):
     check(v.state.set(frame=3)["state"]["frame"] == 3, "［再開する］で、また操作できる")
 
     measure(v, win, gui)
+    takes(v, win, gui)
     check(v.scene.close()["closed"] and v.app.info()["load"]["state"] == "none", "シーンを閉じる")
     gui(lambda: win.set_api_enabled(False))
     check(not os.listdir(os.environ["MA_VIEWER_API_DIR"]), "許可をやめると、接続ファイルを消す")

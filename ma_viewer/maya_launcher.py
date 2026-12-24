@@ -7,6 +7,7 @@
     mv.show(None)          # 空のウィンドウを開く（.ma を開く用途）
     mv.show(r"C:/path/scene.ma")
     mv.show(api=True)      # 外部（AI アプリなど）からの操作を受け付ける（省略時は［設定］→［外部からの操作を許可］のとおり）
+    v = mv.api()           # 開いているビューアを、同じ Maya のスクリプトから操作する（docs/api.md）
     mv.export(r"C:/path/out.msv")   # ウィンドウを開かずに、現在のシーンをパッケージ（.msv）に書き出す
     mv.reload_and_show()   # 開発用: モジュールを読み直してから開く
 """
@@ -47,6 +48,52 @@ def show(load="scene", api=None):
     elif load and os.path.isfile(str(load)):
         win.open_file(str(load))
     return win
+
+
+class _Group:
+    def __init__(self, api, name):
+        self._api = api
+        self._name = name
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return lambda **params: self._api.call("%s.%s" % (self._name, name), **params)
+
+
+class Api:
+    """開いているビューアを、同じプロセス（Maya の中）のスクリプトから操作する。ma_viewer_client と同じ書き方で使える。
+    通信をしないので、［外部からの操作を許可］はオフのままでよい。失敗すると ApiError（kind・message・data）"""
+
+    def __init__(self, window):
+        self._window = window
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return _Group(self, name)
+
+    def call(self, method, **params):
+        """操作を 1 つ実行して、終わるまで待つ。戻り値は結果（dict）"""
+        from .api.methods import ApiError
+        from .qt_compat import QtCore, isValid
+        if not isValid(self._window):
+            raise ApiError("closed", "ビューアを閉じました。mv.show() で開き直して、mv.api() を取り直してください。")
+        if QtCore.QThread.currentThread() is not self._window.thread():
+            raise RuntimeError("mv.api() は Maya のメインスレッドで使ってください（別スレッドからは maya.utils.executeInMainThreadWithResult か ma_viewer_client）")
+        answer = self._window.api_dispatcher().call_local(method, params)
+        if "error" in answer:
+            data = dict(answer["error"]["data"])
+            raise ApiError(data.pop("kind"), answer["error"]["message"], **data)
+        return answer["result"]
+
+
+def api():
+    """開いているビューアを操作するもの（Api）。mv.show() で開いてから使う"""
+    from .qt_compat import isValid
+    if _WINDOW is None or not isValid(_WINDOW):
+        raise RuntimeError("ビューアを開いていません。先に mv.show() を実行してください。")
+    return Api(_WINDOW)
 
 
 def export(path, selection=False, animation=True, textures=None, max_size=None, quality=None):

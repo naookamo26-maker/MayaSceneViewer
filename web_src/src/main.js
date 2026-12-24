@@ -1898,16 +1898,20 @@ class ViewerApp {
   /** テイクを当てるシーン（いまのシーンと、シーンのアニメーション） */
   takeScene() { return { ...this.data, animation: this.sceneAnim || undefined }; }
 
-  /** テイクを土台に当てた animation と report（土台は名前空間ごとに 1 回作る） */
+  /** テイクを土台に当てた animation と report*/
   composeTake(e) {
-    const scene = this.takeScene();
+    return composeAnimation(this.takeScene(), this.takeBase(e), [{ take: e.take, namespace: e.namespace, root: e.root || null }]);
+  }
+
+  /** テイクを当てる土台（当てる先の名前空間・ノードごとに 1 回だけ作る） */
+  takeBase(e) {
     const key = `${e.namespace}\u0000${e.root || ''}`;
     let base = this.takeBases.get(key);
     if (!base) {
-      base = splitAnimation(scene, e.namespace, { root: e.root || null }).base;
+      base = splitAnimation(this.takeScene(), e.namespace, { root: e.root || null }).base;
       this.takeBases.set(key, base);
     }
-    return composeAnimation(scene, base, [{ take: e.take, namespace: e.namespace, root: e.root || null }]);
+    return base;
   }
 
   /** 準備を終えたアニメーション（key: テイクの項目か 'scene'）。anim が違えば（作り直したもの）使わない */

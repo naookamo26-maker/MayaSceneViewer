@@ -499,6 +499,20 @@ export function countMatches(scene, take, tns, base = null, root = null) {
   return n;
 }
 
+/** 結び付けごとに、当てる先のノードの番号（ノードでないもの・見つからないものは -1）。属性は長い名前なら短い名前に直す */
+export function bindingNodes(scene, base, take, tns, root = null) {
+  const index = targetIndex(scene, base, tns, root);
+  const names = new Map((base.graph || []).filter((g) => g.dag >= 0 && g.names).map((g) => [g.dag, g.names]));
+  return (take.bindings || []).map((b) => {
+    const r = b.prop && b.prop !== 'node' ? {} : resolveTarget(index, b.target, take.namespace || '', 'node');
+    const node = r.kind === 'node' ? r.index : -1;
+    return { node, attr: (names.get(node) || {})[b.attr] || b.attr };
+  });
+}
+
+/** 長さの単位の倍率（from の 1 が、to でいくつか） */
+export function unitRatio(from, to) { return (CM_PER_UNIT[from || 'cm'] || 1) / (CM_PER_UNIT[to || 'cm'] || 1); }
+
 /**
  * テイクを当てる先の名前空間を決める（当たる結び付けのいちばん多いもの。同じならテイクの名前空間、それもなければ最初のもの）
  * @returns { namespace, count }

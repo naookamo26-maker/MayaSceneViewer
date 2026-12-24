@@ -24,14 +24,14 @@ EVENTS_KEPT = 1000
 
 
 class _Job:
-    __slots__ = ("method", "params", "client", "reply", "id", "timer", "done")
+    __slots__ = ("method", "params", "client", "reply", "local", "timer", "done")
 
-    def __init__(self, method, params, client, reply):
+    def __init__(self, method, params, client, reply, local=False):
         self.method = method
         self.params = params
         self.client = client             # "ai"・""（ほかのプログラム）
         self.reply = reply
-        self.id = 0
+        self.local = local               # 同じプロセスの中から（call_local。サーバーがなくても受ける）
         self.timer = None
         self.done = False
 
@@ -84,8 +84,6 @@ class Dispatcher(QtCore.QObject):
         server, self.server = self.server, None
         discovery.remove(self.file)
         self.file = None
-        if server is None:
-            return
         self.add_event("exit")
         closed = ApiError("closed", "外部からの操作の受け付けを終えました。")
         for job in [j for j, *_ in self.open_waits] + [j for j, _ in self.event_waits] + list(self.queue) + [self.running]:
@@ -94,7 +92,8 @@ class Dispatcher(QtCore.QObject):
         self.open_waits, self.event_waits, self.running = [], [], None
         self.queue.clear()
         self.waiting_js.clear()
-        server.close()
+        if server is not None:
+            server.close()
 
     def _write_file(self) -> None:
         from .. import __version__
@@ -118,9 +117,24 @@ class Dispatcher(QtCore.QObject):
         """操作を受け付ける（どのスレッドからでも）。終わったら reply({"result"|"error": …}) を 1 回呼ぶ"""
         self._incoming.emit(_Job(method, params, client, reply))
 
+    def call_local(self, method, params) -> dict:
+        """同じプロセスの中（Maya のスクリプトなど。画面のスレッド）から操作して、終わるまで待つ。戻り値: {"result"|"error": …}。
+        待つあいだも画面と読み込みは動く（利用者の入力は、終わってから届く）"""
+        loop = QtCore.QEventLoop()
+        box = {}
+
+        def reply(answer):
+            box.update(answer)
+            loop.quit()
+        if method == "events.wait":
+            self.viewer.run_js("window.mayaViewer && window.mayaViewer.api.setEnabled(true)")      # 選択などの出来事を知らせる
+        self._incoming.emit(_Job(method, params, "", reply, True))
+        loop.exec(QtCore.QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        return box or {"error": ApiError("closed", "ビューアを閉じました。").to_json()}
+
     @Slot(object)
     def _accept(self, job) -> None:
-        if self.server is None:
+        if self.server is None and not job.local:
             return self._fail(job, ApiError("closed", "外部からの操作の受け付けを終えました。"))
         try:
             job.params = validate(job.method, job.params)
@@ -201,11 +215,9 @@ class Dispatcher(QtCore.QObject):
             before(job)
 
         def got(answer):
-            if "error" in answer:
-                e = dict(answer["error"])
-                self._fail(job, ApiError(e.pop("kind", "internal"), e.pop("message", "失敗しました"), **e))
-                return
-            result = answer.get("result") or {}
+            self._fail_or(job, answer, finish)
+
+        def finish(result):
             try:
                 self._finish(job, after(job, result) if after else result)
             except ApiError as exc:
@@ -249,9 +261,7 @@ class Dispatcher(QtCore.QObject):
     def _do_scene_open(self, job) -> None:
         w = self.window
         path = os.path.abspath(os.path.expanduser(job.params["path"]))
-        wait = job.params.get("wait", "animation")
-        if wait not in ("animation", "scene", "none"):
-            raise ApiError("invalid_params", "wait は animation・scene・none のどれかです。", param="wait")
+        wait = self._wait_param(job)
         if not os.path.isfile(path):
             raise ApiError("file_not_found", "ファイルが見つかりません: %s" % os.path.basename(path))
         if not path.lower().endswith((".ma", ".msv", ".json")):
@@ -260,12 +270,36 @@ class Dispatcher(QtCore.QObject):
         n = w.open_file(path)
         if not n:
             raise ApiError("busy", "いまは開けません（Maya からの読み込みなどの途中です）。終わってから、もう一度試してください。")
+        self._wait_load(job, n, wait)
+
+    @staticmethod
+    def _wait_param(job) -> str:
+        wait = job.params.get("wait", "animation")
+        if wait not in ("animation", "scene", "none"):
+            raise ApiError("invalid_params", "wait は animation・scene・none のどれかです。", param="wait")
+        return wait
+
+    def _wait_load(self, job, n, wait) -> None:
+        """番号 n の読み込みを待って答える（wait が none なら、すぐに答える）"""
         if wait == "none":
-            return self._finish(job, {"load": n, "state": w.load_state["state"]})
+            return self._finish(job, {"load": n, "state": self.window.load_state["state"]})
         self.open_waits.append((job, n, wait))
         self._after(job, job.params.get("timeout", 600), lambda: self._open_timeout(job))
         self._release(job)
         self._check_open(job, n, wait)
+
+    def _do_scene_open_maya(self, job) -> None:
+        w = self.window
+        wait = self._wait_param(job)
+        if w.host != "maya":
+            raise ApiError("not_maya", "Maya の中で開いたビューアだけの操作です。ファイルは scene.open で開けます。")
+        self._note(job)
+        before = w.load_state["id"]
+        w.load_from_maya(bool(job.params.get("selection")))
+        n = w.load_state["id"]
+        if n == before:
+            raise ApiError("busy", "読み込みの途中です。終わってから、もう一度試してください。")
+        self._wait_load(job, n, wait)
 
     def _open_timeout(self, job) -> None:
         self.open_waits = [x for x in self.open_waits if x[0] is not job]
@@ -342,6 +376,96 @@ class Dispatcher(QtCore.QObject):
                 f.write(data)
             result.update(path=path, bytes=len(data))
         return result
+
+    # ------------------------------------------------------------------ テイク・パッケージ
+    def _before_takes_export(self, job) -> None:
+        job.params["path"] = self._check_target(job.params, (".msva",))
+
+    def _after_takes_export(self, job, result) -> dict:
+        from .. import package
+        r = package.write_takes(result["takes"], job.params["path"])
+        self.window.log("info", "テイクを書き出しました: %s（%d 個）" % (r["path"], r["takes"]))
+        return {"path": r["path"], "bytes": r["size"], "takes": [t["name"] for t in result["takes"]]}
+
+    def _do_takes_add(self, job) -> None:
+        path = os.path.abspath(os.path.expanduser(job.params["path"]))
+        if not os.path.isfile(path):
+            raise ApiError("file_not_found", "ファイルが見つかりません: %s" % os.path.basename(path))
+        if not path.lower().endswith((".msva", ".ma", ".msv", ".json")):
+            raise ApiError("invalid_params", "読めるのは .msva・.ma・.msv・.json です。", param="path")
+        cur = self.window.current_path
+        if cur and os.path.normcase(os.path.abspath(cur)) == os.path.normcase(path):
+            raise ApiError("invalid_params", "いま開いているシーンのファイルは、テイクとして足せません。", param="path")
+        self._note(job)
+
+        def listed(then):
+            self.call_js("takes.list", {}, job.client, lambda a: self._fail_or(job, a, then))
+
+        def load(before):
+            def done(error):
+                if error:
+                    self._fail(job, ApiError("load_failed", "テイクを足せませんでした: %s" % error))
+                else:
+                    listed(added)
+
+            def added(after):
+                n = len(after["takes"]) - len(before["takes"])
+                if n <= 0:
+                    self._fail(job, ApiError("load_failed", "%s に、いまのシーンに足せるテイクがありません。" % os.path.basename(path)))
+                else:
+                    self._finish(job, dict(after, added=n))
+            self.window.load_take_files([path], done=done)
+        self._after(job, job.params.get("timeout", 600),
+                    lambda: self._fail(job, ApiError("timeout", "時間内に読み込みが終わりませんでした（読み込みは続いています）。")))
+        listed(load)
+
+    def _fail_or(self, job, answer, then) -> None:
+        """画面側の返事が誤りなら job の誤りとして答え、そうでなければ then に渡す"""
+        if "error" in answer:
+            e = dict(answer["error"])
+            self._fail(job, ApiError(e.pop("kind", "internal"), e.pop("message", "失敗しました"), **e))
+        elif not job.done:
+            then(answer.get("result") or {})
+
+    def _do_scene_export(self, job) -> None:
+        w, p = self.window, job.params
+        path = self._check_target(p, (".msv",))
+        opts = w.package_options()
+        for k, name, lo, hi in (("max_size", "maxSize", 0, 16384), ("quality", "quality", 1, 100)):
+            if k in p:
+                if not lo <= p[k] <= hi:
+                    raise ApiError("invalid_params", "%s は %d〜%d です。" % (k, lo, hi), param=k)
+                opts[name] = p[k]
+        if "textures" in p:
+            modes = [k for k, _ in w.PACKAGE_TEXTURE_MODES]
+            if p["textures"] not in modes:
+                raise ApiError("invalid_params", "textures は %s のどれかです。" % "・".join(modes), param="textures", allowed=modes)
+            opts["textures"] = p["textures"]
+        opts["view"] = p.get("view", opts["view"])
+        if w.load_state["state"] != "ready":
+            raise ApiError("loading", "アニメーションを読み込み中です。events.wait で load.ready を待ってください。")
+        self._note(job)
+        scene, src = w.current_scene, (w.current_scene.get("source") or {}).get("packagePath")
+
+        def write(raw):
+            view = json.loads(raw) if isinstance(raw, str) and raw else None
+
+            def got(takes):
+                if job.done:
+                    return
+                try:
+                    r = w.write_package_file(scene, path, opts, src, view, "keep" if takes is None else takes)
+                except Exception as exc:  # noqa: BLE001
+                    w.log("warn", traceback.format_exc())
+                    self._fail(job, ApiError("file_error", "書き出せませんでした: %s" % exc))
+                    return
+                out = {"path": path, "bytes": r["size"], "textures": r["textures"], "takes": r.get("takes") or 0, "view": bool(r["view"])}
+                if r["warnings"]:
+                    out["notes"] = r["warnings"][:20]
+                self._finish(job, out)
+            w.viewer.get_takes(got)
+        self._after(job, JS_TIMEOUT, lambda: self._fail(job, ApiError("timeout", "ビューアの画面から応答がありません。")))
+        w.viewer.run_js("window.mayaViewer.getViewState()" if opts["view"] else "''", write)
 
     # ------------------------------------------------------------------ 出来事
     def add_event(self, kind: str, **data) -> None:
