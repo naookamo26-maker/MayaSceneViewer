@@ -39,7 +39,7 @@ import { TEMPLATE_HEX, isTemplated } from './displayType.js';
 import { CameraIcons, cameraFrustum, cameraParams } from './cameraView.js';
 import { SequencerPanel, activeShot, bakeOrder, shotStarts, shotTime } from './sequencer.js';
 import { CurveEditor } from './curveEditor.js';
-import { warningsText } from './warnGroups.js';
+import { findNodeNames, nodeLookup, warningsText } from './warnGroups.js';
 import { BakeWorkers } from './bakeWorkers.js';
 import { bakeFrames, createBaker } from './rigBakeCore.js';
 import { EvalProfiler } from './profiler.js';
@@ -3417,7 +3417,19 @@ class ViewerApp {
   // ------------------------------------------------------------------ 警告
   onWarningsChanged(list) {
     // Qt には一覧と、分類ごとに見出し・仕切りで分けた文章を送る（warnGroups.js。ブラウザのダイアログと同じ分け方）
-    if (this.bridge && this.bridge.warningsChanged) this.bridge.warningsChanged(JSON.stringify({ list, text: warningsText(list) }));
+    if (!this.bridge || !this.bridge.warningsChanged) return;
+    // links: 文章の中のノードの名前の場所 [開始, 終わり, [ノードの番号]]（Qt のパネルでクリックできるようにする）
+    const text = warningsText(list);
+    const links = findNodeNames(text, nodeLookup(this.data)).map((f) => [f.start, f.end, f.nodes]);
+    this.bridge.warningsChanged(JSON.stringify({ list, text, links }));
+  }
+
+  /** 警告の中のノードの名前をクリックした: 選んで、階層でも見えるようにする */
+  selectFromWarning(nodes) {
+    if (!this.built || !nodes.length) return;
+    this.setSelection(nodes, { notify: true });
+    this.ui.revealSelected();
+    this.ui.setMessage(`${this.data.nodes[this.selected].name} を選択しました${nodes.length > 1 ? `（同じ名前のノード ${nodes.length} 個）` : ''}。F で画面に収めます`, 6000);
   }
 
   /** 警告の一覧を開く（Qt では別ウィンドウ、ブラウザではページ内のダイアログ） */
@@ -4510,6 +4522,8 @@ window.mayaViewer = {
   frameAll() { app.frameAll(); },
   undo() { return app.undo(); },
   redo() { return app.redo(); },
+  /** 警告のパネル（Qt）で、ノードの名前をクリックした */
+  selectFromWarning(nodes) { app.selectFromWarning(nodes); return true; },
   /** ［表示の設定を既定に戻す］（Qt 版の［設定］） */
   resetViewPrefs() { app.resetViewPrefs(); return true; },
   getWarnings() { return (app.ui.warnings || []).slice(); },

@@ -1,7 +1,7 @@
 // 画面のパネル類（DOM）。描画やシーン操作は app（main.js）に任せる。
 
 import { CONTROL_ROLES, ROLE_LABELS } from './controlRoles.js';
-import { groupWarnings } from './warnGroups.js';
+import { findNodeNames, groupWarnings, nodeLookup } from './warnGroups.js';
 import { ROLE_COLORS } from './controlOverlay.js';
 import { getPref, removePref, setPref } from './prefs.js';
 
@@ -299,6 +299,13 @@ export class UI {
     this.bindMenus();
     $('btn-undo').addEventListener('click', () => this.app.undo());
     $('btn-warnings').addEventListener('click', () => this.app.showWarnings());
+    // 警告の中のノードの名前: クリックで選ぶ（ビューが見えるようにダイアログは閉じる）
+    $('warn-body').addEventListener('click', (e) => {
+      const b = e.target.closest('.warn-node');
+      if (!b) return;
+      $('warn-dialog').close();
+      this.app.selectFromWarning(b.dataset.nodes.split(',').map(Number));
+    });
     $('warn-dialog-close').addEventListener('click', () => $('warn-dialog').close());
     $('btn-redo').addEventListener('click', () => this.app.redo());
     $('btn-frame-all').addEventListener('click', () => this.app.frameAll());
@@ -1437,9 +1444,18 @@ export class UI {
     btn.title = `警告 ${list.length} 件を表示`;
     btn.setAttribute('aria-label', btn.title);
     // 分類ごとに見出しと仕切りで分ける（Qt の警告パネルと同じ分け方。warnGroups.js）
+    const lookup = nodeLookup(this.app.data);
+    const linked = (w) => {
+      let h = '', at = 0;
+      for (const f of findNodeNames(w, lookup)) {
+        h += esc(w.slice(at, f.start)) + `<button type="button" class="warn-node" data-nodes="${f.nodes.join(',')}" title="クリックで選択">${esc(w.slice(f.start, f.end))}</button>`;
+        at = f.end;
+      }
+      return h + esc(w.slice(at));
+    };
     $('warn-body').innerHTML = list.length
-      ? groupWarnings(list).map((g) => `<section class="warn-group"><h3>${esc(g.name)}（${g.items.length} 件）</h3>`
-        + '<ul>' + g.items.map((w) => `<li>${esc(w)}</li>`).join('') + '</ul></section>').join('')
+      ? '<p class="muted small">青い名前をクリックすると、そのノードを選択します。</p>' + groupWarnings(list).map((g) => `<section class="warn-group"><h3>${esc(g.name)}（${g.items.length} 件）</h3>`
+        + '<ul>' + g.items.map((w) => `<li>${linked(w)}</li>`).join('') + '</ul></section>').join('')
       : '<p class="muted">警告はありません。</p>';
     this.app.onWarningsChanged(this.warnings);
   }

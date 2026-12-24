@@ -46,3 +46,27 @@ export function warningsText(list) {
   return groups.map((g) => [`■ ${g.name}（${g.items.length} 件）`, '─'.repeat(40), ...g.items.map((t) => `・${t}`)].join('\n'))
     .join('\n\n');
 }
+
+/**
+ * 警告の文章に出てくる名前 → シーンのノードを引く表。同じ名前が複数あれば、すべてのノード。
+ * 形状データのないシェイプなど、シーンにない名前は、末尾の Shape を除いた名前（Maya の付け方）の transform で引く
+ */
+export function nodeLookup(data) {
+  const nodes = (data && data.nodes) || [];
+  const by = new Map();
+  const add = (key, ni) => { const l = by.get(key); if (!l) by.set(key, [ni]); else if (!l.includes(ni)) l.push(ni); };
+  nodes.forEach((n, i) => { add(n.name, i); if (n.path) add(n.path, i); });
+  for (const m of (data && data.meshes) || []) if (m.transform >= 0) { add(m.name, m.transform); if (m.path) add(m.path, m.transform); }
+  return (name) => by.get(name) || (/Shape\d*$/.test(name) && by.get(name.replace(/Shape(\d*)$/, '$1'))) || null;
+}
+
+/** 文章の中の、シーンのノードの名前（名前空間・DAG のパスつきも）の場所 → [{ start, end, nodes: [ノードの番号] }] */
+export function findNodeNames(text, lookup) {
+  const out = [];
+  for (const m of String(text).matchAll(/[A-Za-z_|][\w:|]*/g)) {
+    const name = m[0].replace(/[:|]+$/, '');              // 「arm_geo: …」の区切りのコロンは名前ではない
+    const nodes = name && lookup(name);
+    if (nodes) out.push({ start: m.index, end: m.index + name.length, nodes });
+  }
+  return out;
+}

@@ -1,7 +1,7 @@
 // 警告の分類（warnGroups.js）: 分類ごとに見出し・仕切りで分けた一覧
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { groupOf, groupWarnings, warningsText } from '../src/warnGroups.js';
+import { groupOf, groupWarnings, warningsText, findNodeNames, nodeLookup } from '../src/warnGroups.js';
 
 test('警告の文章から分類を決める', () => {
   const cases = [
@@ -32,4 +32,18 @@ test('分類の順に並べ、見出し（件数）・仕切り線・空行で�
   assert.match(text, /^■ ファイル・リファレンス・単位（1 件）\n─+\n・リファレンス「arm」を読み込みませんでした。\n\n■ マテリアル/);
   assert.match(text, /■ アニメーション・リグ（2 件）\n─+\n・カーブは再生しません。\n・もう 1 つ。/);
   assert.equal(warningsText([]), '警告はありません。');
+});
+
+test('警告の中のノードの名前を見つける（名前空間・パス・シェイプ・同じ名前）', () => {
+  const data = {
+    nodes: [{ name: 'arm_geo', path: '|arm_geo' }, { name: 'rig:wrist', path: '|rig:wrist' }, { name: 'hand', path: '|a|hand' },
+      { name: 'hand', path: '|b|hand' }, { name: 'lost', path: '|lost' }],
+    meshes: [{ name: 'arm_geoShape', path: '|arm_geo|arm_geoShape', transform: 0 }],
+  };
+  const find = (t) => findNodeNames(t, nodeLookup(data)).map((f) => [t.slice(f.start, f.end), f.nodes]);
+  assert.deepEqual(find('arm_geoShape: 形状と rig:wrist（pointConstraint）'), [['arm_geoShape', [0]], ['rig:wrist', [1]]]);
+  assert.deepEqual(find('hand の tx、|b|hand は'), [['hand', [2, 3]], ['|b|hand', [3]]]);
+  assert.deepEqual(find('lostShape: データがありません'), [['lostShape', [4]]]);
+  assert.deepEqual(find('arm_geo2・my_arm_geo は別の名前'), []);
+  assert.deepEqual(findNodeNames('arm_geo', nodeLookup(null)), []);
 });

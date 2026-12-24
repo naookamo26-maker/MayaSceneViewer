@@ -65,7 +65,7 @@ python tests/qt_maps_test.py                            # フラットライト�
 python tests/qt_toolbar_test.py                         # ツールバー（アイコンの切り替え・メニューの開閉と状態表示）
 python tests/qt_overlay_test.py                         # ビューポートの中央の表示（起動直後の案内・読み込み中・エラー）が重ならない
 python tests/qt_menu_test.py                            # メニューの構成・書き出しのオプションボックス（❒）・区切り線の色（暗い・明るい配色）・［ウインドウ］→［評価のプロファイラ］
-python tests/qt_warnings_test.py                        # 警告のパネル（ログとタブ切り替え、メニュー・アイコンから開く、読み込み直しで更新、コピー）
+python tests/qt_warnings_test.py                        # 警告のパネル（ログとタブ切り替え、メニュー・アイコンから開く、読み込み直しで更新、コピー、ノードの名前のクリックで選択）
 python tests/qt_review_test.py                          # ログの読み込みの経過・ステータスバー 1 列・キャッシュの使用量と上限・警告の分類・リグの診断のウィンドウ
 python tests/qt_tree_panel_test.py                      # 階層の開閉（Shift+クリック・すべて開閉）と左パネルの幅
 python tests/qt_reference_tree_test.py                  # 階層のリファレンスの印・名前空間、メッシュの行の選択と選択情報のメッシュの欄
