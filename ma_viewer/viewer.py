@@ -264,6 +264,7 @@ class ViewerWidget(QtWidgets.QWidget):
         self.bridge.historySignal.connect(self.historyChanged)
         self.warnings: list = []
         self.warnings_text = ""                       # 分類ごとに見出し・仕切りで分けた文章（ビューアが作る）
+        self.warnings_links: list = []                # 文章の中のノードの名前の場所 [開始, 終わり, [ノードの番号]]
         self.bridge.warningsSignal.connect(self._on_warnings)
         self.bridge.showWarningsSignal.connect(self.showWarningsRequested)
         self.bridge.logSignal.connect(self.logMessage)
@@ -444,6 +445,7 @@ class ViewerWidget(QtWidgets.QWidget):
             data = json.loads(text)
         except ValueError:
             data = []
+        self.warnings_links = list(data.get("links") or []) if isinstance(data, dict) else []
         if isinstance(data, dict):
             self.warnings = [str(w) for w in data.get("list") or []]
             self.warnings_text = str(data.get("text") or "")
@@ -729,8 +731,10 @@ class ViewerWindow(QtWidgets.QMainWindow):
 
         # 警告: ログと同じ下部のパネルに置き、タブで切り替える
         # 一覧は分類ごとに見出し・仕切り線・空行で分けた文章（ビューアの warnGroups.js が分ける）
-        self.warn_view = QtWidgets.QPlainTextEdit()
-        self.warn_view.setReadOnly(True)
+        # ノードの名前はリンクにして、クリックでそのノードを選ぶ（場所はビューアが調べる。_on_warnings_changed）
+        self.warn_view = QtWidgets.QTextBrowser()
+        self.warn_view.setOpenLinks(False)
+        self.warn_view.anchorClicked.connect(self._on_warning_node_clicked)
         self.warn_view.setPlainText("警告はありません。")
         copy_btn = QtWidgets.QPushButton("すべてコピー")
         copy_btn.clicked.connect(self.copy_warnings)
@@ -739,6 +743,7 @@ class ViewerWindow(QtWidgets.QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.warn_view, 1)
         row = QtWidgets.QHBoxLayout()
+        row.addWidget(QtWidgets.QLabel("色の付いた名前をクリックすると、そのノードを選択します。"))
         row.addStretch(1)
         row.addWidget(copy_btn)
         lay.addLayout(row)
@@ -911,10 +916,27 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self.a_redo.setText(("やり直す: %s" % redo_label if can_redo else "やり直す") + "\tCtrl+Y")
 
     def _on_warnings_changed(self, warnings):
-        self.warn_view.setPlainText(self.viewer.warnings_text if warnings else "警告はありません。")
+        view = self.warn_view
+        view.setCurrentCharFormat(QtGui.QTextCharFormat())          # 前のリンクの書式を、新しい文章に残さない
+        view.setPlainText(self.viewer.warnings_text if warnings else "警告はありません。")
+        cursor = QtGui.QTextCursor(view.document())
+        cursor.beginEditBlock()
+        for start, end, nodes in self.viewer.warnings_links if warnings else []:
+            fmt = QtGui.QTextCharFormat()
+            fmt.setAnchor(True)
+            fmt.setAnchorHref("#" + ",".join(str(int(n)) for n in nodes))
+            fmt.setForeground(view.palette().link())
+            cursor.setPosition(start)
+            cursor.setPosition(end, QtGui.QTextCursor.MoveMode.KeepAnchor)
+            cursor.mergeCharFormat(fmt)
+        cursor.endEditBlock()
         title = "警告（%d 件）" % len(warnings) if warnings else "警告"
         self.warn_dock.setWindowTitle(title)
         self.a_warn.setText(title)
+
+    def _on_warning_node_clicked(self, url):
+        nodes = [int(n) for n in url.fragment().split(",") if n.isdigit()]
+        self.viewer.run_js("window.mayaViewer && window.mayaViewer.selectFromWarning(%s)" % json.dumps(nodes))
 
     def show_warnings(self):
         """下部のパネルで警告のタブを前面に出す"""

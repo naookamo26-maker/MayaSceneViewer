@@ -19,6 +19,7 @@ def main() -> int:
     ap.add_argument("--shot", default=None)
     args = ap.parse_args()
     from ma_viewer.qt_compat import QtCore, QtWidgets
+    from PySide6 import QtTest
     QtCore.QCoreApplication.setAttribute(QtCore.Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
     from ma_viewer.app import apply_dark_style
@@ -94,6 +95,24 @@ def main() -> int:
                   "すべてコピー（分類ごとの文章）"),
             nxt()))
 
+    def s_link(nxt):
+        # ノードの名前をクリックすると、そのノードを選び、階層でも見える
+        win.open_file(os.path.join(ROOT, "samples", "anim_sample.ma"))
+
+        def click():
+            v = win.warn_view
+            c = v.document().find("forearm_twist")
+            check(c.charFormat().isAnchor() and v.toPlainText() == win.viewer.warnings_text, "ノードの名前がリンクになる")
+            v.setTextCursor(c)
+            v.ensureCursorVisible()
+            QtTest.QTest.mouseClick(v.viewport(), QtCore.Qt.MouseButton.LeftButton,
+                                    pos=v.cursorRect(c).center() - QtCore.QPoint(6, 0))
+            QtCore.QTimer.singleShot(400, lambda: js(
+                "JSON.stringify({ sel: window.mayaViewer.getStats().selected, "
+                "row: !window.mayaViewer.debug.app.ui.selectedRow.hidden })",
+                lambda r: (check(r["sel"].endswith("|forearm_twist") and r["row"], "クリックで選び、階層を開く: %s" % r), nxt())))
+        QtCore.QTimer.singleShot(2500, click)
+
     def s_dialog(nxt):
         js("""JSON.stringify((() => { window.mayaViewer.debug.app.ui.openWarningDialog();
               const d = document.getElementById('warn-dialog'); const r = { open: d.open, items: d.querySelectorAll('li').length };
@@ -114,7 +133,7 @@ def main() -> int:
             win.grab().save(os.path.join(args.shot, name))
 
     win.viewer.pageReady.connect(lambda: QtCore.QTimer.singleShot(200, lambda: run(
-        [s_load, s_badge, s_menu, s_toolbar, s_update, s_dialog, s_clear, lambda _: app.quit()])))
+        [s_load, s_badge, s_menu, s_toolbar, s_update, s_link, s_dialog, s_clear, lambda _: app.quit()])))
     QtCore.QTimer.singleShot(60000, lambda: (print("NG タイムアウト"), ok.update(v=False), app.quit()))
     app.exec()
     print("結果:", "OK" if ok["v"] else "NG")
