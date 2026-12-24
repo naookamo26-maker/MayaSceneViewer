@@ -28,6 +28,7 @@
         <button class="menu-btn" id="btn-window-menu" aria-haspopup="true" aria-expanded="false" aria-controls="menu-window">ウインドウ <svg width="8" height="8" viewBox="0 0 8 8" aria-hidden="true"><path d="M1 2.5 4 5.5 7 2.5" fill="none" stroke="currentColor" stroke-width="1.3"/></svg></button>
         <div class="menu-panel menu-actions" id="menu-window" hidden data-close-on-pick>
           <button type="button" class="menu-item" id="btn-profiler" title="再生中の 1 フレームの処理の内訳と、リグの評価の種類ごとの時間・再生キャッシュの状態を表示する">評価のプロファイラ</button>
+          <button type="button" class="menu-item" id="btn-help" title="キー・マウスの操作とボタンの一覧">操作方法（F1）</button>
         </div>
       </div>
     </div>
@@ -88,7 +89,7 @@
           <div class="menu-row"><label for="opt-jsize">ジョイントの大きさ</label>
             <input type="range" id="opt-jsize" min="0.2" max="4" step="0.1" value="1"></div>
           <div class="menu-sep"></div>
-          <label class="check"><input type="checkbox" id="opt-hud" checked> 再生のフレームレートを表示（ヘッドアップディスプレイ）</label>
+          <label class="check" title="ビューポートの右下に出す（ヘッドアップディスプレイ）"><input type="checkbox" id="opt-hud" checked> 再生のフレームレートを表示</label>
           <div class="menu-sep"></div>
           <p class="menu-label">リグの再生キャッシュ（メモリの上限）</p>
           <div class="choices grid cols3" id="opt-playback-cache" role="radiogroup" aria-label="リグの再生キャッシュの上限" data-setting="playbackCacheMB" title="リグの評価結果をフレームごとに覚えて、2 周目以降の再生を速くする（オフにすると毎回計算する）。設定は次回の起動でも使う"><button type="button" role="radio" aria-checked="false" data-value="0">オフ</button><button type="button" role="radio" aria-checked="false" data-value="128">128MB</button><button type="button" role="radio" aria-checked="false" data-value="256">256MB</button><button type="button" role="radio" aria-checked="false" data-value="512">512MB</button><button type="button" role="radio" aria-checked="false" data-value="1024">1GB</button><button type="button" role="radio" aria-checked="false" data-value="2048">2GB</button></div>
@@ -153,10 +154,11 @@
       </div>
       <div id="pane-tree" class="pane" aria-labelledby="tree-title">
         <div class="tree-tools">
-          <input type="search" id="tree-filter" placeholder="名前で絞り込み" aria-label="名前で絞り込み">
+          <input type="search" id="tree-filter" placeholder="名前で絞り込み" title="名前の一部か、* と ? のワイルドカード（例: *_ctrl）" aria-label="名前で絞り込み">
           <button class="icon-btn" id="tree-expand-all" title="すべて開く" aria-label="すべて開く"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect x="1.5" y="1.5" width="11" height="11" rx="1.5" fill="none" stroke="currentColor"/><path d="M4 7h6M7 4v6" stroke="currentColor" stroke-width="1.4"/></svg></button>
           <button class="icon-btn" id="tree-collapse-all" title="すべて閉じる" aria-label="すべて閉じる"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><rect x="1.5" y="1.5" width="11" height="11" rx="1.5" fill="none" stroke="currentColor"/><path d="M4 7h6" stroke="currentColor" stroke-width="1.4"/></svg></button>
         </div>
+        <p id="tree-none" class="muted small" role="status" hidden></p>
         <div id="tree" class="tree" role="tree" aria-label="ノード階層"></div>
       </div>
       <div class="resizer" id="left-resizer" role="separator" aria-orientation="vertical" aria-controls="left"
@@ -171,7 +173,7 @@
     <div id="vp-hud" hidden role="status" aria-live="off" title="再生中に実際に表示できたフレーム数（1 秒あたり）と、シーンのフレームレート"></div>
     <div id="vp-cache" hidden role="status" aria-live="off" title="リグの再生キャッシュ: 覚えたフレーム数 / 再生範囲のフレーム数と、使っているメモリ（目安）。タイムラインの上端の緑の帯が覚えたフレーム"></div>
     <div id="legend" hidden></div>
-    <div id="vp-hint">Alt+マウス: 視点の操作　クリック・ドラッグ: 選択</div>
+    <div id="vp-hint">Alt+マウス: 視点の操作　クリック・ドラッグ: 選択　F1: 操作方法</div>
     <div id="timeline" role="group" aria-label="タイムライン" hidden>
       <div class="tl-btns" role="group" aria-label="戻る">
         <button class="icon-btn" id="tl-first" aria-label="先頭のフレーム" title="先頭のフレーム（Home）"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true" fill="currentColor"><rect x="1.5" y="3" width="1.5" height="8"/><path d="M8 3v8L3.5 7Z"/><path d="M12.5 3v8L8 7Z"/></svg></button>
@@ -350,6 +352,15 @@
     <div class="dlg-body">
       <p class="muted">自動でコピーできませんでした。Ctrl+C（Mac は ⌘+C）でコピーしてください。</p>
       <div class="url-row"><input type="text" id="copy-input" aria-label="コピーする URL" readonly spellcheck="false"></div>
+    </div>
+  </dialog>
+
+  <!-- 操作方法（ブラウザのみ。Qt では別ウィンドウ。helpDialog.js） -->
+  <dialog id="help-dialog" aria-labelledby="help-dialog-title">
+    <div class="dlg-head"><h2 id="help-dialog-title">操作方法</h2><button type="button" class="btn" id="help-dialog-close">閉じる</button></div>
+    <div class="help-main">
+      <div class="help-side"><input type="search" id="help-search" placeholder="検索（例: 再生、F8）" aria-label="操作を検索"><nav id="help-nav" aria-label="項目"></nav></div>
+      <div id="help-body"></div>
     </div>
   </dialog>
 

@@ -26,6 +26,9 @@ import { classifyControls } from './controlRoles.js';
 import { fillHeatmap, fillInfluenceBlend, fillSolid, vertexWeights } from './weights.js';
 import { UI, referenceOf } from './ui.js';
 import { connectBridge, isQtHost } from './bridge.js';
+import { HelpDialog } from './helpDialog.js';
+import { attachPrefs, getPref, prefsInApp, removePref, setPref, validSettings } from './prefs.js';
+import { mostlySameNodes, sceneIdentity } from './reopen.js';
 import { History, sameChanges } from './history.js';
 import { compareGpuCpuSkinning } from './skinCheck.js';
 import { AnimationClip, clipRange, worldRotationDegrees } from './animation.js';
@@ -79,6 +82,8 @@ const TOOLS = ['select', 'translate', 'rotate', 'scale'];
 const VIEW_SETTING_KEYS = ['shading', 'wire', 'skin', 'joints', 'xray', 'grid', 'curves', 'controls', 'controlColor',
   'controlSizeMode', 'controlSize', 'controlHidden', 'axes', 'jointSize', 'weightMode', 'textures', 'alpha', 'alphaStyle',
   'poseSource', 'lighting', 'mapView', 'maps', 'normalFlipY', 'cameraIcons', 'cameraGate', 'hud'];
+// 次の起動でも使う表示の設定（Qt 版）。姿勢の基準はシーンごとに決まり、ウェイトとマップの単独表示は調べるときだけのものなので覚えない
+const PREF_KEYS = VIEW_SETTING_KEYS.filter((k) => !['poseSource', 'weightMode', 'mapView'].includes(k));
 const VIEW_STATE_VERSION = 1;
 const num = (n) => n.toLocaleString('ja-JP');
 const MB = 1024 * 1024;
@@ -103,7 +108,11 @@ function withTarget(e) {
 
 class ViewerApp {
   constructor() {
-    this.settings = { ...DEFAULTS };
+    this.userView = prefsInApp() ? validSettings(getPref('view'), DEFAULTS, PREF_KEYS) : {};   // 自分で変えた表示の設定（覚える分）
+    this.settings = { ...DEFAULTS, ...this.userView };
+    this.quietPrefs = 0;        // 1 以上の間に変えた表示の設定は覚えない（.msv・URL の表示の状態を入れている間など）
+    this.autoShown = new Set(); // メッシュのないシーンで、自動でオンにした表示（'joints'・'curves'）
+    this.reopenFrame = null;    // 開き直したシーンで、アニメーションが届いたら戻すフレームなど（applyReopenFrame）
     this.data = null;
     this.built = null;
     this.selected = -1;         // リード（最後に選んだノード。パネル・ハンドル・カーブエディタはこのノード）
@@ -180,6 +189,7 @@ class ViewerApp {
     this.bindEvents();
     connectBridge((b) => {
       this.bridge = b;
+      attachPrefs(b);
       if (b.jsReady) b.jsReady();
       this.logGpu();
       // 保存した設定（再生キャッシュの上限）を読み戻す
@@ -469,6 +479,7 @@ class ViewerApp {
       this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
     }
     window.addEventListener('keydown', (e) => {
+      if (document.querySelector('dialog[open]')) return;      // 操作方法・警告などを開いている間は、ビューアのキー操作をしない
       // 文字を入力する欄では、文字入力・取り消し（ブラウザ標準）を優先する。スライダー・チェックボックスなどは
       // 押したあともフォーカスが残るので、その欄自身の操作（スライダーの矢印キーなど）以外はビューアのキー操作にする
       if (isTextEntry(e.target, e.key)) return;
@@ -492,6 +503,7 @@ class ViewerApp {
         return;
       }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (k === 'f1' && !isQtHost()) { this.showHelp(); e.preventDefault(); return; }   // Qt 版は［ヘルプ］のショートカット
       if (this.hasTimeline && (k === ',' || k === '.' || k === 'home' || k === 'end')) {
         if (k === ',') this.stepKey(-1);            // Maya と同じ: , / . = 前／次のキー
         else if (k === '.') this.stepKey(1);
@@ -864,12 +876,25 @@ class ViewerApp {
     input.select();
   }
 
+  /** 操作方法（ブラウザのみ。Qt 版は別ウィンドウ） */
+  showHelp() {
+    if (!this.help) this.help = new HelpDialog(__HELP_SECTIONS__);
+    this.help.open();
+  }
+
   /** ［URL から開く］のダイアログ */
   bindShareUi() {
     const dlg = document.getElementById('url-dialog');
     const input = document.getElementById('url-input');
     const open = document.getElementById('btn-open-url');
     const copy = document.getElementById('btn-copy-url');
+    const help = document.getElementById('btn-help');
+    if (help) {
+      help.addEventListener('click', () => {
+        if (this.ui.closeMenus) this.ui.closeMenus();
+        this.showHelp();
+      });
+    }
     const profiler = document.getElementById('btn-profiler');
     if (profiler) {
       profiler.addEventListener('click', () => {
@@ -913,6 +938,7 @@ class ViewerApp {
     this.pendingPackage = null;
     this.sourceUrl = this.pendingSourceUrl || null;     // URL から開いたときの URL（［URL をコピー］で使う）
     this.pendingSourceUrl = null;
+    const identity = sceneIdentity(data, { url: this.sourceUrl, fileName: this.pendingSceneKey && this.pendingSceneKey.replace(/^file:|\|[^|]*\|[^|]*$/g, '') });
     this.sceneFileKey = this.pendingSceneKey || null;  // ブラウザで開いたファイルの印（Qt 版は Python が見分ける）
     this.pendingSceneKey = null;
     if (!this.renderer) return false;
@@ -920,7 +946,9 @@ class ViewerApp {
     this.pause();
     try {
       validateScene(data);
+      const reopen = this.captureReopen(data, identity);     // 同じシーンの開き直しなら、見ていた状態を引き継ぐ
       this.clearScene();
+      this.sceneIdentity = identity;
       const tb = performance.now();
       const built = buildScene(data);    // ウェイトは常に正規化する
       const buildMs = performance.now() - tb;
@@ -996,6 +1024,8 @@ class ViewerApp {
       this.ui.showNodeInfo(null);
       this.ui.showVertexInfo(null);
       this.ui.showPoseFor(-1);
+      // 開き直しで、自動でオンにしたものがなければ（自分でオフにしたなど）、そのままにする
+      if (!data.savedView && !this.queryView && (!reopen || reopen.auto)) this.showRigWithoutMeshes();
       this.frameAll(true);
       // 保存したときに Maya のビューで見ていたカメラから表示する（persp などの起動時のカメラなら自由視点）
       const vc = data.viewCamera ?? -1;
@@ -1039,7 +1069,8 @@ class ViewerApp {
       // .msv に保存した表示の状態（カメラ・表示設定・非表示・フレーム・ポーズ）
       if (data.savedView) {
         try {
-          const skipped = this.applyViewState(data.savedView);
+          // 開き直しでは、表示・テイクは引き継ぐほうを使う（ポーズなど、引き継がないものだけを入れる）
+          const skipped = this.applyViewState(reopen ? { ...data.savedView, visibility: null, takes: null } : data.savedView);
           this.ui.setMessage('保存された表示の状態で開きました（A で全体を表示）'
             + (skipped ? `。シーンにないノード ${skipped} 個は飛ばしました` : ''), 6000);
         } catch (err) {
@@ -1058,6 +1089,7 @@ class ViewerApp {
           this.log('warn', 'URL の指定を反映できませんでした: ' + (err && err.message || err));
         }
       }
+      if (reopen && !qvUsed) this.applyReopen(reopen);
       this.updateToolbarHints();
       if (data.savedView || qvUsed) mark('表示の状態');
       return true;
@@ -1070,6 +1102,11 @@ class ViewerApp {
   }
 
   clearScene() {
+    this.reopenFrame = null;
+    this.sceneIdentity = '';
+    // 前のシーンのために自動でオンにした表示を戻す
+    for (const k of this.autoShown) this.setSetting(k, false, { auto: true });
+    this.autoShown.clear();
     this.takes = [];
     this.activeTake = -1;
     this.sceneAnim = null;
@@ -1165,6 +1202,11 @@ class ViewerApp {
       if (!opts.restoring && this.bridge && this.bridge.saveSetting) this.bridge.saveSetting(key, String(value));
     }
     this.settings[key] = value;
+    if (!opts.auto) this.autoShown.delete(key);
+    if (!opts.auto && !this.quietPrefs && prefsInApp() && PREF_KEYS.includes(key)) {
+      this.userView[key] = value;
+      setPref('view', this.userView);
+    }
     if (key === 'playbackCacheMB') { this.sharePlayback(); this.updateCacheView(); this.scheduleBake(); }
     if (key === 'gizmoSize' && this.gizmo) this.gizmo.setSize(value);
     if (key === 'space' && this.gizmo) this.gizmo.setSpace(value);
@@ -1639,6 +1681,7 @@ class ViewerApp {
     if (this.activeTake >= 0 && this.takes[this.activeTake]) return this.setTake(this.activeTake);
     this.activeTake = -1;
     const ok = this.applyAnimation(anim, { key: 'scene' });
+    this.applyReopenFrame();                              // 開き直したシーン（Qt 版はアニメーションが後から届く）
     this.takePanel.render();
     return ok;
   }
@@ -3995,8 +4038,93 @@ class ViewerApp {
     return v;
   }
 
+  /**
+   * メッシュのないシーン（リグ・骨だけ）: ジョイントとカーブの表示が両方オフだと何も見えないので、このシーンの間だけオンにする
+   * （次のシーンでは戻す。覚える設定も変えない）
+   */
+  showRigWithoutMeshes() {
+    if (this.built.meshes.length || this.settings.joints || this.settings.curves) return;
+    if (this.built.jointIndices.length) this.autoShown.add('joints');
+    if (this.curves.items.some(Boolean)) this.autoShown.add('curves');
+    for (const k of this.autoShown) this.setSetting(k, true, { auto: true });
+  }
+
+  /** ［表示の設定を既定に戻す］（Qt 版の［設定］）: 覚えた表示の設定を消して、いまの表示も既定にする */
+  resetViewPrefs() {
+    this.quietPrefs++;
+    try { for (const k of PREF_KEYS) this.setSetting(k, JSON.parse(JSON.stringify(DEFAULTS[k]))); } finally { this.quietPrefs--; }
+    this.userView = {};
+    removePref('view');
+    this.ui.setMessage('表示の設定を既定に戻しました');
+  }
+
+  // ------------------------------------------------------------------ 開き直し（見ていた状態の引き継ぎ）
+  /** いまのシーンと同じものを開き直すなら、引き継ぐ状態（そうでなければ null）。前のシーンを消す前に呼ぶ */
+  captureReopen(data, identity) {
+    if (!this.built || !identity || identity !== this.sceneIdentity || !mostlySameNodes(this.data.nodes, data.nodes)) return null;
+    const v = this.viewState();
+    for (const k of this.autoShown) delete v.settings[k];     // 自動でオンにした表示は、読み直した内容で決め直す
+    const paths = (list) => list.map((ni) => this.data.nodes[ni].path);
+    const take = this.activeTake >= 0 ? this.takes[this.activeTake] : null;
+    return {
+      auto: this.autoShown.size > 0,
+      // ポーズ確認の変更は引き継がない（読み直したファイルの姿勢を見るため）。フレームはアニメーションが届いてから入れる
+      view: { version: v.version, settings: v.settings, camera: v.camera, visibility: v.visibility },
+      selection: paths(this.selection),
+      tree: this.ui.treeState(),
+      take: take && take.take ? { index: v.takes ? v.takes.active : -1, name: take.take.name } : null,
+      // まだアニメーションが届いていなければ（続けて開き直した）、前回から引き継いだものをそのまま渡す
+      frame: this.clip ? { frame: this.frame, range: take ? null : this.sceneRange, poseSource: this.settings.poseSource,
+        sequence: v.sequence || null, camera: v.camera } : this.reopenFrame,
+    };
+  }
+
+  /** 引き継いだ状態を入れる（シーンの読み込みの最後） */
+  applyReopen(r) {
+    this.applyViewState(r.view);
+    this.ui.restoreTreeState(r.tree);
+    const byPath = new Map(this.data.nodes.map((n, i) => [n.path, i]));
+    const sel = r.selection.map((p) => byPath.get(p)).filter((ni) => ni !== undefined);
+    if (sel.length) this.setSelection(sel, { notify: false });
+    this.reopenFrame = r.frame;
+    if (r.take) {
+      // テイクの一覧は、.msv に入っているもの以外は開き直すと空になる。見ていたテイクがなければ、フレームは引き継がない
+      const e = this.takes[r.take.index];
+      if (e && e.take && e.take.name === r.take.name) this.setTake(r.take.index, { quiet: true });
+      else this.reopenFrame = null;
+    }
+    this.applyReopenFrame();
+    this.ui.setMessage('開き直しました。視点・フレーム・選択はそのままです（A で全体を表示）', 6000);
+  }
+
+  /** 引き継いだフレーム・再生範囲・姿勢の基準・シーケンスを入れる（アニメーションがまだなら、届いてから） */
+  applyReopenFrame() {
+    const r = this.reopenFrame;
+    if (!r || !this.hasTimeline) return;
+    this.reopenFrame = null;
+    // カメラのビューを動かした分はフレームを変えると戻るので、読み込み中に視点を変えていなければ入れ直す
+    const same = JSON.stringify(this.viewState().camera) === JSON.stringify(r.camera);
+    if (r.range) this.setPlaybackRange(r.range[0], r.range[1]);         // 自分で変えた範囲だけ。変えていなければ、ファイルの範囲
+    this.applyFrame(Math.min(Math.max(r.frame, this.clip.start), this.clip.end));
+    if (r.sequence && this.sequence) {
+      if (r.sequence.follow) this.setSequenceFrame(r.sequence.frame, { follow: true });
+      else this.seqFrame = Math.min(Math.max(r.sequence.frame, this.sequence.start), this.sequence.end);
+      this.updateSequencePanel();
+    }
+    if (r.poseSource !== this.settings.poseSource) {
+      this.poseSourceChosen = true;
+      this.setSetting('poseSource', r.poseSource);
+    }
+    if (same && r.camera.edited && !(r.sequence && r.sequence.follow)) this.applyViewState({ version: VIEW_STATE_VERSION, camera: r.camera });
+  }
+
   /** 保存した表示の状態を入れる（シーンの読み込みの最後）。戻り値: シーンに見つからなかったノードの数 */
   applyViewState(v) {
+    this.quietPrefs++;                                   // ファイル・URL の設定は、自分の設定として覚えない
+    try { return this.putViewState(v); } finally { this.quietPrefs--; }
+  }
+
+  putViewState(v) {
     if (!this.built || !v || typeof v !== 'object') return 0;
     if ((v.version || 1) > VIEW_STATE_VERSION) throw new Error(`新しい版の表示の状態です（version ${v.version}）`);
     const byPath = new Map(this.data.nodes.map((n, i) => [n.path, i]));
@@ -4382,6 +4510,8 @@ window.mayaViewer = {
   frameAll() { app.frameAll(); },
   undo() { return app.undo(); },
   redo() { return app.redo(); },
+  /** ［表示の設定を既定に戻す］（Qt 版の［設定］） */
+  resetViewPrefs() { app.resetViewPrefs(); return true; },
   getWarnings() { return (app.ui.warnings || []).slice(); },
   showWarnings() { app.showWarnings(); },
   getHistory() {

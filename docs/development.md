@@ -34,15 +34,15 @@ MayaSceneViewer/
 │  ├─ schema.py           共通 JSON の定義と検証
 │  ├─ package.py          パッケージ（.msv）の書き出しと読み込み（テクスチャの WebP への変換）
 │  ├─ viewer.py           Qt のウィンドウ・WebEngine 表示・読み込みスレッド・Maya 連携
-│  ├─ help_dialog.py      操作方法のウィンドウ（ヘルプ → 操作方法）
+│  ├─ help_dialog.py      操作方法のウィンドウ（ヘルプ → 操作方法。内容は web/help.json）
 │  ├─ app.py / cli.py     起動・コマンドライン（--selftest）
 │  ├─ resources.py        画面ファイル・アイコンの場所を探す（exe の一時展開フォルダにも対応）
 │  ├─ icon/               アイコン（SVG と、packaging/make_icon.py で作る MayaSceneViewer.ico）
 │  ├─ maya_launcher.py    Maya からの起動
 │  ├─ qt_compat.py        PySide6 の import
-│  └─ web/                ビューア（index.html・style.css・viewer.bundle.js）
+│  └─ web/                ビューア（index.html・style.css・viewer.bundle.js）と、操作方法の内容（help.json。Qt 版が読み、ブラウザ版はビルドで埋め込む）
 ├─ web_src/               ビューアの JS ソース（three.js r187）とビルド・テスト
-│                          （main.js 本体・ui.js 画面・rig.js リグの評価・nodeDef.js 自作ノードの定義の評価・trax.js クリップ・sequencer.js カメラシーケンサ・cameraView.js カメラ など）
+│                          （main.js 本体・ui.js 画面・rig.js リグの評価・nodeDef.js 自作ノードの定義の評価・trax.js クリップ・sequencer.js カメラシーケンサ・cameraView.js カメラ・prefs.js 覚える設定・reopen.js 開き直し など）
 ├─ samples/               検証用の .ma と期待値（textured_project/ はテクスチャ確認用、reference_project/ はリファレンス確認用の Maya プロジェクト）
 ├─ tools/                 検証用データの生成（make_*_sample.py。アニメーション・リグ・テクスチャ・表示とカメラ・Trax・カメラシーケンサ・選択の可否・リファレンスなど）
 ├─ tests/                 テスト
@@ -72,6 +72,7 @@ python tests/qt_reference_tree_test.py                  # 階層のリファレ�
 python tests/qt_tree_virtual_test.py                    # ノードの多いシーンの階層（見えている行だけを描く: スクロール・F・キー操作・クリック・目のアイコン・絞り込み）
 python tests/qt_properties_test.py                      # 右パネル: カメラの欄（焦点距離・画角・このカメラから見る）、頂点の欄の出し分け
 python tests/qt_camera_menu_test.py                     # カメラの多いシーンのメニュー（一覧のスクロール）と、解像度ゲートがタイムラインに重ならないこと
+python tests/qt_reopen_test.py                          # F5 で視点・フレーム・選択を引き継ぐ、表示の設定・ウィンドウの大きさを次の起動でも使う、メッシュのないリグの表示
 python tests/qt_undo_test.py                            # 元に戻す・やり直し（キー・メニュー・操作の単位）
 python tests/qt_visibility_test.py                      # ノードの表示・非表示（目のアイコン・Ctrl+H / Shift+H）
 python tests/qt_viscam_test.py                          # リグで切り替える表示・シーンのカメラ（開いたときのカメラ・メニューの 2 クリック）・バインドポーズのボタン・効果のないボタンの表示・グリッドの軸の色
@@ -83,6 +84,8 @@ python tests/qt_rig_test.py                             # リグ（IK・コン�
 python tests/qt_playback_cache_test.py                  # リグの再生キャッシュ（空き時間に作る・ポーズ確認で作り直す・元に戻すと残したものを使う・キーのある値は作り直さない・タイムラインの帯と表示・上限の設定と保存）
 python tests/qt_load_test.py                            # 読み込み中の動き（前のシーンの再生・再生キャッシュの作成を止める・同じファイルは読み直さない・別のファイルを開くと中止して最後のものだけ読む・失敗しても前のシーンが残る）
 ```
+
+ビューアは表示の設定などを次の起動でも使うので、Qt のテストは設定の保存先を分けて動かします（Linux なら `XDG_CONFIG_HOME=$(mktemp -d) python tests/qt_….py`。CI も同じ）。自分の設定が残っていると、既定の表示を前提にしたテストが失敗することがあります。
 
 画面のない環境（Linux のサーバー・CI）では、仮の画面（Xvfb）と、WebGL のソフトウェア描画（SwiftShader）で Qt のテストを動かします。
 GPU がないと、指定なしでは「WebGL のコンテキストを作れない」で失敗します。Qt の xcb プラグインが読めない

@@ -25,7 +25,7 @@ def main() -> int:
         print("PyInstaller が見つかりません。pip install pyinstaller でインストールしてください。")
         return 1
     web = os.path.join(ROOT, "ma_viewer", "web")
-    missing = [f for f in ("index.html", "style.css", "viewer.bundle.js") if not os.path.isfile(os.path.join(web, f))]
+    missing = [f for f in ("index.html", "style.css", "viewer.bundle.js", "help.json") if not os.path.isfile(os.path.join(web, f))]
     if missing:
         print("ビューアのファイルが足りません: %s（web_src で npm run build を実行してください）" % ", ".join(missing))
         return 1

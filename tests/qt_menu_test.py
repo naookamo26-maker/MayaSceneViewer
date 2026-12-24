@@ -68,7 +68,7 @@ def main() -> int:
           "［ファイル］はファイルの操作だけ: %s" % file_items)
     set_items = [a.menu().title() if a.menu() else (label(a) if not a.isSeparator() else "-")
                  for a in win.settings_menu.actions()]
-    check(set_items == ["アニメーションを読み込む", "リファレンスを読み込む", "-", "変換結果のキャッシュ"],
+    check(set_items == ["アニメーションを読み込む", "リファレンスを読み込む", "-", "表示の設定を既定に戻す", "-", "変換結果のキャッシュ"],
           "［設定］に読み込みの設定: %s" % set_items)
     check(win.a_export_pkg.shortcut().toString() == "Ctrl+Shift+E", "書き出しのショートカットは Ctrl+Shift+E のまま")
     win_menu = next(a.menu() for a in win.menuBar().actions() if a.text() == "ウインドウ")
