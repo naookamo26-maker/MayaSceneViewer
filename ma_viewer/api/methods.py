@@ -76,6 +76,33 @@ METHODS: Dict[str, Method] = {
         "depth": P("int", "たどる段数（既定 4、最大 20）"),
         "limit": P("int", "返すノードの数の上限（既定 60、最大 500）"),
     }),
+    "rig.sample": Method("動きを測る: フレームごとの位置・距離・角度・速さなどと、条件に合う区間（画面は変えない）", {
+        "measures": P("list", "測るもの [{id, type, …}]。type は position・distance・angle・speed・channel・lowest", True),
+        "frames": P("object|list", "{start, end, step} か、フレームの配列（省略時は再生範囲）"),
+        "where": P("list", "条件 [{measure: id, above, below}]。すべてに合うフレームの区間を intervals に返す"),
+        "min_frames": P("int", "区間として数える、続いたフレームの数（既定 1）"),
+        "gap": P("int", "この数までの途切れはつなげて 1 つの区間にする（既定 0）"),
+        "values": P("bool", "フレームごとの値も返す（既定 true。false なら、まとめと区間だけ）"),
+    }),
+    "anim.keys": Method("ノードを動かすキー（フレーム・値・接線の種類）", {
+        "nodes": P("list|str", "ノード（パスか、1 つに決まる名前）の一覧（最大 100）", True),
+        "attrs": P("list", "属性（tx・ry など。t・r・s なら 3 成分）"),
+        "range": P("list", "この範囲のキーだけ [開始, 終了]"),
+    }),
+    "skin.weights": Method("スキンのウェイト。何も付けなければインフルエンスごとのまとめ", {
+        "mesh": P("str", "メッシュ（メッシュか transform の名前）", True),
+        "vertices": P("list", "この頂点のウェイトを返す（番号の配列、最大 1000）"),
+        "joint": P("str", "このジョイントのウェイトが付いた頂点を、大きい順に返す"),
+        "mirror": P("bool", "左右（バインド時の X の正負）で対になる頂点を比べ、差の大きい順に返す"),
+        "tolerance": P("number", "mirror で、差があるとみなす大きさ（既定 0.01）"),
+        "limit": P("int", "返す数（既定 50、最大 1000）"),
+    }),
+    "marks.set": Method("画面に印を付け、クリックでその場所へ移る一覧を出す（前の印は消える。印はファイルに保存しない）", {
+        "items": P("list", "印 [{type, label, note, color, frame, …}]。type は point・text・line・path・vertices", True),
+        "title": P("str", "一覧の見出し"),
+        "add": P("bool", "前の印を残して足す"),
+    }, "js", True),
+    "marks.clear": Method("印を消す", {}, "js", True),
     "state.get": Method("いまの表示の状態（設定・カメラ・フレーム・表示・ポーズ・選択）", {}),
     "state.set": Method("表示の状態を変える。誤りがあれば何も変えない", {
         "settings": P("object", "表示の設定"),

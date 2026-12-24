@@ -3,7 +3,8 @@ const BUSY_MS = 4000;                   // 最後の操作からこの時間は�
 
 const LABELS = {
   'scene.open': 'シーンを開いています', 'scene.close': 'シーンを閉じました', 'image.capture': '画面を見ています', 'state.set': '表示を変えています',
-  'view.frame': '視点を動かしています',
+  'view.frame': '視点を動かしています', 'rig.sample': '動きを測っています', 'anim.keys': 'キーを調べています', 'skin.weights': 'ウェイトを調べています',
+  'marks.set': '印を付けています', 'marks.clear': '印を消しました',
 };
 
 export class ApiPanel {

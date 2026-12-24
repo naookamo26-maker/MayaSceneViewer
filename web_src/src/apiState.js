@@ -349,7 +349,7 @@ export function applyCamera(app, c, aspect = null) {
     }
     return;
   }
-  const { box, minRadius } = app.boundsOf(c.nodes);
+  const { box, minRadius } = c.box ? { box: c.box, minRadius: app.boundsOf([]).minRadius } : app.boundsOf(c.nodes);
   const target = box.getCenter(new Vector3());
   const size = box.getSize(new Vector3());
   if (size.length() / 2 < minRadius) size.setScalar(minRadius * 2 / Math.sqrt(3));

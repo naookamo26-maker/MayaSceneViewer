@@ -86,7 +86,7 @@ export function findNodes(app, names, p) {
 }
 
 /** いま表示している姿勢の、親の空間での値（移動・回転（度。回転順・jointOrient を除いた値）・スケール） */
-function shownLocal(app, ni) {
+export function shownLocal(app, ni) {
   const f = app.channelFrame(ni);
   const { t, q, s } = decomposeMaya(app.built.nodeObjects[ni].matrix);
   const deg = (v) => new Matrix4().makeRotationFromEuler({ isEuler: true, x: v[0] * D2R, y: v[1] * D2R, z: v[2] * D2R, order: 'ZYX' });

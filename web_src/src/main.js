@@ -428,6 +428,7 @@ class ViewerApp {
       const tb = recording ? performance.now() : 0;
       if (this.skinBatches) this.skinBatches.sync();
       this.curves.sync();
+      if (this.api) this.api.marks.sync();                   // 外部からの操作で付けた印
       this.scene.matrixWorldAutoUpdate = false;
       if (recording) {
         const t1 = performance.now();
